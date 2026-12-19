@@ -124,3 +124,25 @@ def test_spread_artists():
     assert sorted(x.rating_key for x in out) == ["1", "2", "3", "4", "5"]
     assert all(a != b for a, b in zip(artists, artists[1:-1]))  # only the forced tail may repeat
     assert out[0].rating_key == "1"
+
+
+def test_mistral5_reasoning_parts_and_effort():
+    from unittest.mock import MagicMock
+
+    from backend.llm_client import LLMClient, _text_content
+
+    assert _text_content([{"type": "thinking", "thinking": [{"type": "text", "text": "hmm"}]},
+                          {"type": "text", "text": "[1]"}]) == "[1]"
+    assert _text_content("plain") == "plain" and _text_content(None) == ""
+
+    client = LLMClient.__new__(LLMClient)
+    client.provider = "mistral"
+    client._client = MagicMock()
+    msg = MagicMock(content=[{"type": "thinking"}, {"type": "text", "text": '["Warm"]'}])
+    client._client.chat.completions.create.return_value = MagicMock(
+        choices=[MagicMock(message=msg)], usage=MagicMock(prompt_tokens=10, completion_tokens=5))
+    out = client._complete_openai("p", "s", "mistral-5-flash")
+    assert out.content == '["Warm"]'
+    assert client._client.chat.completions.create.call_args.kwargs["reasoning_effort"] == "low"
+    client._complete_openai("p", "s", "mistral-medium-latest")
+    assert "reasoning_effort" not in client._client.chat.completions.create.call_args.kwargs

@@ -63,8 +63,8 @@ MODEL_DEFAULTS = {
         "generation": "gemini-3.5-flash-lite",
     },
     "mistral": {
-        "analysis": "mistral-medium-latest",
-        "generation": "mistral-medium-latest",
+        "analysis": "mistral-5-flash",
+        "generation": "mistral-5-flash",
     },
     "ollama": {
         "analysis": "",  # Populated from Ollama API

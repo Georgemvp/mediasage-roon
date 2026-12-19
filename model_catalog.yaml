@@ -122,6 +122,12 @@ gemini:
 
 # Mistral (fork addition). Prices from mistral.ai/pricing, Dec 2026; check them there if they matter to you.
 mistral:
+  mistral-5-flash:
+    label: Mistral 5 Flash
+    context: 1_000_000
+    input_cost: 0.21
+    output_cost: 0.60
+    effort: low
   mistral-medium-latest:
     label: Mistral Medium
     context: 128_000
