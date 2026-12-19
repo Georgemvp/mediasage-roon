@@ -10,6 +10,7 @@ import re
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 from urllib.parse import quote
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
@@ -17,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse
 from starlette.responses import StreamingResponse
 import httpx
+from pydantic import BaseModel, Field
 
 from backend.config import (
     MODEL_DEFAULTS,
@@ -95,7 +97,7 @@ from backend.models import (
 )
 from backend.plex_client import PlexClient as PlexClientInstance, get_plex_client, init_plex_client
 from backend.jellyfin_client import JellyfinClient, get_jellyfin_client, init_jellyfin_client
-from backend import genre_groups, library_cache, roon_export, scheduler, seasons, sonic
+from backend import dayparts, genre_groups, library_cache, roon_export, scheduler, seasons, sonic, weather
 from backend.model_catalog import CATALOG_BY_ID, MODEL_CATALOG
 from backend.llm_client import (
     TOKENS_PER_ALBUM,
@@ -854,9 +856,56 @@ async def get_library_status() -> LibraryCacheStatusResponse:
 
 @app.get("/api/seasons/now")
 async def season_now(mode: str = "subtle") -> dict:
-    """Fork addition: what the date means for playlists right now (and the text the AI gets)."""
+    """Fork addition: what the date and weather mean for playlists right now (and the text the AI gets)."""
     day = seasons.today()
-    return {**seasons.describe_nl(day), "prompt": seasons.context(day, mode)}
+    weather_text, weather_now = await asyncio.to_thread(weather.for_now)
+    return {**seasons.describe_nl(day), "prompt": seasons.context(day, mode), "weer": weather_now,
+            "weer_prompt": weather_text}
+
+
+class DaypartSetupRequest(BaseModel):
+    """Fork addition: create the weekly daypart playlists that don't exist yet."""
+
+    days: list[int] = [0, 1, 2, 3, 4, 5, 6]
+    dayparts: list[str] = ["ochtend", "middag", "avond", "nacht"]
+    taste: str = Field("", max_length=1000)  # extra wishes for all of them, e.g. "veel soul en jazz"
+    track_count: int = Field(25, ge=5, le=100)
+    seasonal: Literal["off", "subtle", "strong"] = "subtle"
+    genres: list[str] = []
+    decades: list[str] = []
+    exclude_artists: list[str] = []
+    min_rating: int = Field(0, ge=0, le=10)
+    max_tracks_to_ai: int = Field(2000, ge=0)
+    timezone: str = "Europe/Amsterdam"
+
+
+@app.get("/api/dayparts")
+async def dayparts_overview() -> dict:
+    """Fork addition: the week grid (which day x daypart has a playlist) and the setup progress."""
+    have = await asyncio.to_thread(dayparts.existing_moments)
+    grid = [
+        {"weekday": d, "daypart": p, "label": dayparts.label_nl(d, p),
+         "schedule_id": have[(d, p)]["id"] if (d, p) in have else None}
+        for d in range(7) for p in dayparts.DAYPARTS
+    ]
+    return {"grid": grid, "setup": dayparts.state(), "dayparts": list(dayparts.DAYPARTS)}
+
+
+@app.post("/api/dayparts/setup", status_code=202)
+async def dayparts_setup(request: DaypartSetupRequest) -> dict:
+    """Fork addition: start creating the missing daypart playlists in the background."""
+    media_client = get_current_media_client()
+    if not media_client or not media_client.is_connected():
+        raise HTTPException(status_code=503, detail="Media server not connected")
+    if not get_llm_client():
+        raise HTTPException(status_code=400, detail="No AI provider is configured")
+    try:
+        started = dayparts.setup(request.days, request.dayparts, request.model_dump())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not started:
+        raise HTTPException(status_code=409, detail="Daypart playlists are being created already")
+    return dayparts.state()
 
 
 @app.post("/api/moods/sync")
@@ -1132,6 +1181,9 @@ async def generate_playlist_sse(request: GenerateRequest) -> StreamingResponse:
             artists=request.artists,
             exclude_artists=request.exclude_artists,
             seasonal=request.seasonal,
+            moment_weekday=request.moment_weekday,
+            moment_daypart=request.moment_daypart,
+            use_weather=request.use_weather,
         )
 
     return StreamingResponse(

@@ -163,7 +163,8 @@ def update_schedule(
 # Generation fields a schedule's request may change (fork addition)
 EDITABLE_REQUEST_FIELDS = (
     "prompt", "genres", "decades", "include_untagged", "artists", "exclude_artists", "track_count",
-    "exclude_live", "min_rating", "max_tracks_to_ai", "seasonal",
+    "exclude_live", "min_rating", "max_tracks_to_ai", "seasonal", "moment_weekday", "moment_daypart",
+    "use_weather",
 )
 
 

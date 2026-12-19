@@ -125,7 +125,7 @@ def context(day: date, mode: str) -> str:
     if mode not in ("subtle", "strong"):
         return ""
     name, feel = season(day)
-    lines = [f"Today is {DAYS[day.weekday()]} {day.day} {day.strftime('%B')} {day.year}: {name} in the Netherlands "
+    lines = [f"Date: {DAYS[day.weekday()]} {day.day} {day.strftime('%B')} {day.year}: {name} in the Netherlands "
              f"({feel})."]
     now = current_moments(day)
     if now:

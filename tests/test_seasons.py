@@ -118,7 +118,7 @@ def test_generator_adds_season_text(monkeypatch):
     events = list(generator.generate_playlist_stream(prompt="x", genres=[], decades=[], seasonal="strong",
                                                      today=date(2026, 12, 24)))
     prompt = llm.generate.call_args[0][0]
-    assert "Time of year: Today is Thursday 24 December 2026" in prompt and "Christmas (tomorrow)" in prompt
+    assert "Time of year: Date: Thursday 24 December 2026" in prompt and "Christmas (tomorrow)" in prompt
     assert saved["request"]["seasonal"] == "strong"
     assert any(e.startswith("event: complete") for e in events)
     llm.generate.reset_mock()

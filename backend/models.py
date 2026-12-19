@@ -306,6 +306,9 @@ class GenerateRequest(BaseModel):
     min_rating: int = Field(0, ge=0, le=10)  # Plex 0-10 scale (half star = 1); 0 = any
     max_tracks_to_ai: int = 2000  # 0 = no limit (fork: was 500; bigger mood-ranked pools gave better playlists)
     seasonal: Literal["off", "subtle", "strong"] = "subtle"  # fork: how much the date counts (backend/seasons.py)
+    moment_weekday: int | None = Field(None, ge=0, le=6)  # fork: the day it is for, 0 = Monday (backend/dayparts.py)
+    moment_daypart: Literal["ochtend", "middag", "avond", "nacht"] | None = None  # fork: the part of that day
+    use_weather: bool = True  # fork: weather forecast for that moment (backend/weather.py)
 
     @model_validator(mode="after")
     def check_flow(self) -> "GenerateRequest":

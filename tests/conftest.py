@@ -11,6 +11,7 @@ def _no_fork_env(monkeypatch):
     """The fork's MISTRAL_API_KEY and ROON_* variables must not leak from the developer's shell."""
     for var in ("MISTRAL_API_KEY", "ROON_PLAYLIST_DIR", "ROON_PATH_FROM", "ROON_PATH_TO"):
         monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("WEATHER", "off")  # no network in tests
 
 
 @pytest.fixture

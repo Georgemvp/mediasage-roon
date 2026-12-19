@@ -12,7 +12,7 @@ from backend.llm_client import get_llm_client
 from backend.models import GenerateResponse, Track
 from backend.plex_client import PlexQueryError
 from backend.config import get_current_media_client
-from backend import library_cache, seasons, sonic
+from backend import dayparts, library_cache, seasons, sonic, weather
 
 logger = logging.getLogger(__name__)
 
@@ -200,6 +200,9 @@ def generate_playlist_stream(
     avoid_keys: list[str] | None = None,
     seasonal: str = "subtle",
     today=None,
+    moment_weekday: int | None = None,
+    moment_daypart: str | None = None,
+    use_weather: bool = True,
 ) -> Generator[str, None, None]:
     """Generate a playlist with streaming progress updates.
 
@@ -235,8 +238,24 @@ def generate_playlist_stream(
         logger.info("Fetching tracks: genres=%s, decades=%s, min_rating=%s, using_cache=%s",
                     genres, decades, min_rating, using_cache)
         # Fork addition: the date (season, holidays) colours the choice; see backend/seasons.py
-        day = today or seasons.today()
+        day = dayparts.target_day(today or seasons.today(), moment_weekday)
         season_text = seasons.context(day, seasonal)
+        # Fork addition: the moment it is for (Friday evening...) and the weather expected then
+        moment_text = dayparts.context(moment_weekday, moment_daypart)
+        weather_text, weather_now = "", None
+        if use_weather:
+            try:
+                if moment_text:
+                    start, end, en = dayparts.DAYPARTS[moment_daypart]
+                    weather_text, weather_now = weather.for_moment(
+                        day, start, end, f"{dayparts.DAY_EN[moment_weekday]} {en}")
+                elif not today:
+                    weather_text, weather_now = weather.for_now()
+            except Exception as e:
+                logger.warning("Weather context failed: %s", e)
+        if weather_now:
+            yield emit("progress", {"step": "fetching",
+                                    "message": f"Weather: {weather_now['en']}, {weather_now['temp']}°C"})
 
         # Fork addition: rank the pool by Plex moods / sonic neighbours instead of sampling it blindly
         mood_calls: list = []
@@ -258,7 +277,7 @@ def generate_playlist_stream(
                     request_text = " ".join(filter(None, [
                         prompt, additional_notes,
                         ", ".join(a for a in (refinement_answers or []) if a),
-                        season_text,
+                        moment_text, weather_text, season_text,
                     ]))
                     wanted_moods, mood_response = sonic.choose_moods(llm_client, request_text, sonic.mood_vocabulary())
                     if mood_response is not None:
@@ -345,6 +364,10 @@ def generate_playlist_stream(
             if answered:
                 generation_parts.append(f"User preferences: {', '.join(answered)}")
 
+        if moment_text:
+            generation_parts.append(f"Moment: {moment_text}")
+        if weather_text:
+            generation_parts.append(weather_text)
         if season_text:
             generation_parts.append(f"Time of year: {season_text}")
 
@@ -511,6 +534,9 @@ def generate_playlist_stream(
                 "min_rating": min_rating,
                 "max_tracks_to_ai": max_tracks_to_ai,
                 "seasonal": seasonal,
+                "moment_weekday": moment_weekday,
+                "moment_daypart": moment_daypart,
+                "use_weather": use_weather,
             }
             if save_to_history:
                 result_id = library_cache.save_result(
