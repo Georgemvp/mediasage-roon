@@ -194,12 +194,15 @@ def claim(schedule_id: str, only_if_due: bool = False) -> bool:
 # =============================================================================
 
 
-def _generate(request: GenerateRequest) -> tuple[list[str], str, float]:
-    """Run a generation to the end. Returns (rating keys, narrative, estimated cost)."""
+def _generate(request: GenerateRequest, avoid_keys: list[str] | None = None) -> tuple[list[str], str, float]:
+    """Run a generation to the end. Returns (rating keys, narrative, estimated cost).
+
+    avoid_keys (fork addition): the playlist's current tracks, so a refresh brings new music.
+    """
     rating_keys: list[str] = []
     complete: dict[str, Any] | None = None
     params = request.model_dump(exclude={"seed_track"})
-    for chunk in generate_playlist_stream(**params, save_to_history=False):
+    for chunk in generate_playlist_stream(**params, save_to_history=False, avoid_keys=avoid_keys):
         # Each chunk is one SSE event: "event: <name>\ndata: <json>\n\n"
         event, _, data = chunk.partition("\ndata: ")
         if not data:
@@ -229,7 +232,13 @@ def _refresh(schedule: dict[str, Any]) -> tuple[int, float]:
     if not any(p.rating_key == schedule["playlist_id"] for p in media_client.get_playlists()):
         raise ScheduleError("The playlist was not found on the media server. Delete this schedule if it is gone.")
 
-    rating_keys, narrative, cost = _generate(GenerateRequest(**schedule["request"]))
+    previous: list[str] = []
+    if hasattr(media_client, "get_playlist_track_keys"):
+        try:
+            previous = media_client.get_playlist_track_keys(schedule["playlist_id"])
+        except Exception as e:
+            logger.warning("Could not read the playlist's current tracks: %s", e)
+    rating_keys, narrative, cost = _generate(GenerateRequest(**schedule["request"]), previous)
     result = media_client.update_playlist(schedule["playlist_id"], rating_keys, "replace", narrative)
     if not result.get("success"):
         raise ScheduleError(f"Could not update the playlist: {result.get('error') or 'unknown error'}", cost)

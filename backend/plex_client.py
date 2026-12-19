@@ -341,6 +341,52 @@ class PlexClient(BaseMediaClient):
                 }
         return out
 
+    # --- Fork addition: Plex moods and sonic analysis (ideas from MusicSeed) ---
+
+    def get_mood_tags(self) -> list[tuple[str, str]]:
+        """(tag id, mood name) for every track mood Plex knows in this library (Plex Pass sonic analysis)."""
+        if not self._server or not self._library:
+            raise RuntimeError(self._error or "Plex not connected")
+        data = self._server.query(f"/library/sections/{self._library.key}/mood?type=10")
+        return [(el.attrib["key"], el.attrib["title"]) for el in data if el.attrib.get("key") and el.attrib.get("title")]
+
+    def get_mood_track_keys(self, mood_id: str) -> list[str]:
+        """Rating keys of the tracks tagged with one mood (the track-level filter is exact, unlike list results)."""
+        if not self._server or not self._library:
+            raise RuntimeError(self._error or "Plex not connected")
+        data = self._server.query(f"/library/sections/{self._library.key}/all?type=10&mood={mood_id}")
+        return [el.attrib["ratingKey"] for el in data if el.attrib.get("ratingKey")]
+
+    def nearest(self, rating_key: str, limit: int = 500, max_distance: float = 1.0) -> list[tuple[str, float]]:
+        """Sonically nearest tracks as (rating key, distance), closest first. Empty when Plex has no analysis."""
+        if not self._server:
+            return []
+        try:
+            data = self._server.query(
+                f"/library/metadata/{rating_key}/nearest?limit={int(limit)}&maxDistance={max_distance}"
+            )
+        except NotFound:
+            return []
+        out = []
+        for el in data:
+            key, dist = el.attrib.get("ratingKey"), el.attrib.get("distance")
+            if key and dist is not None:
+                try:
+                    out.append((key, float(dist)))
+                except ValueError:
+                    continue
+        return out
+
+    def get_playlist_track_keys(self, playlist_id: str) -> list[str]:
+        """Rating keys currently in a playlist (empty if it is gone)."""
+        if not self._server:
+            return []
+        try:
+            data = self._server.query(f"/playlists/{playlist_id}/items")
+        except NotFound:
+            return []
+        return [el.attrib["ratingKey"] for el in data if el.attrib.get("ratingKey")]
+
     def get_library_stats(self) -> dict[str, Any]:
         """Get statistics about the music library.
 

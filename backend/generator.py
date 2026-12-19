@@ -12,7 +12,7 @@ from backend.llm_client import get_llm_client
 from backend.models import GenerateResponse, Track
 from backend.plex_client import PlexQueryError
 from backend.config import get_current_media_client
-from backend import library_cache
+from backend import library_cache, sonic
 
 logger = logging.getLogger(__name__)
 
@@ -197,11 +197,12 @@ def generate_playlist_stream(
     exclude_artists: list[str] | None = None,
     include_untagged: bool = False,
     save_to_history: bool = True,
+    avoid_keys: list[str] | None = None,
 ) -> Generator[str, None, None]:
     """Generate a playlist with streaming progress updates.
 
     Yields SSE-formatted events with progress updates and final result.
-    Scheduled refreshes pass save_to_history=False.
+    Scheduled refreshes pass save_to_history=False, and the tracks of the previous run as avoid_keys.
     """
     def emit(event: str, data: dict) -> str:
         return f"event: {event}\ndata: {json.dumps(data)}\n\n"
@@ -231,18 +232,52 @@ def generate_playlist_stream(
 
         logger.info("Fetching tracks: genres=%s, decades=%s, min_rating=%s, using_cache=%s",
                     genres, decades, min_rating, using_cache)
+        # Fork addition: rank the pool by Plex moods / sonic neighbours instead of sampling it blindly
+        mood_calls: list = []
+        wanted_moods: list[str] = []
+        track_moods: dict[str, list[str]] = {}
+        use_sonic = using_cache and sonic.has_moods()
         try:
-            filtered_tracks = _get_tracks_from_cache_or_plex(
-                plex_client=media_client,
-                genres=genres,
-                decades=decades,
-                exclude_live=exclude_live,
-                min_rating=min_rating,
-                max_tracks_to_ai=max_tracks_to_ai,
-                artists=artists,
-                exclude_artists=exclude_artists,
-                include_untagged=include_untagged,
-            )
+            if use_sonic:
+                pool = [_cached_track_to_model(t) for t in library_cache.get_tracks_by_filters(
+                    genres=genres, decades=decades, min_rating=min_rating, exclude_live=exclude_live,
+                    limit=0, artists=artists, exclude_artists=exclude_artists, include_untagged=include_untagged,
+                )]
+                scores: dict[str, float] = {}
+                if seed_track:
+                    wanted_moods = sonic.moods_for([seed_track.rating_key]).get(seed_track.rating_key, [])
+                    scores.update(sonic.seed_neighbour_scores(media_client, seed_track.rating_key))
+                else:
+                    yield emit("progress", {"step": "fetching", "message": "Matching your request to moods..."})
+                    request_text = " ".join(filter(None, [
+                        prompt, additional_notes,
+                        ", ".join(a for a in (refinement_answers or []) if a),
+                    ]))
+                    wanted_moods, mood_response = sonic.choose_moods(llm_client, request_text, sonic.mood_vocabulary())
+                    if mood_response is not None:
+                        mood_calls.append(mood_response)
+                for key, n in sonic.mood_scores(wanted_moods).items():
+                    scores[key] = scores.get(key, 0) + n
+                limit = max_tracks_to_ai if max_tracks_to_ai > 0 else 2000
+                filtered_tracks = sonic.rank_pool(pool, scores, limit, avoid=set(avoid_keys or []))
+                track_moods = sonic.moods_for(t.rating_key for t in filtered_tracks)
+                logger.info("Sonic pool: %d of %d tracks, moods=%s, scored=%d, avoided=%d",
+                            len(filtered_tracks), len(pool), wanted_moods, len(scores), len(avoid_keys or []))
+                if wanted_moods:
+                    yield emit("progress", {"step": "fetching",
+                                            "message": "Leaning towards: " + ", ".join(wanted_moods).lower()})
+            else:
+                filtered_tracks = _get_tracks_from_cache_or_plex(
+                    plex_client=media_client,
+                    genres=genres,
+                    decades=decades,
+                    exclude_live=exclude_live,
+                    min_rating=min_rating,
+                    max_tracks_to_ai=max_tracks_to_ai,
+                    artists=artists,
+                    exclude_artists=exclude_artists,
+                    include_untagged=include_untagged,
+                )
         except PlexQueryError as e:
             yield emit("error", {"message": f"Plex server error: {e}"})
             return
@@ -262,10 +297,12 @@ def generate_playlist_stream(
         # Step 3: Build track list
         yield emit("progress", {"step": "preparing", "message": f"Preparing {len(filtered_tracks)} tracks for AI..."})
 
-        track_list = "\n".join(
-            f"{i+1}. {t.artist} - {t.title} ({t.album}, {t.year or 'Unknown year'})"
-            for i, t in enumerate(filtered_tracks)
-        )
+        def track_line(i: int, t: Track) -> str:
+            line = f"{i+1}. {t.artist} - {t.title} ({t.album}, {t.year or 'Unknown year'})"
+            mood_text = sonic.describe(track_moods.get(t.rating_key, []), wanted_moods)
+            return f"{line} [{mood_text}]" if mood_text else line
+
+        track_list = "\n".join(track_line(i, t) for i, t in enumerate(filtered_tracks))
 
         # Build the generation prompt
         generation_parts = []
@@ -293,6 +330,9 @@ def generate_playlist_stream(
             answered = [a for a in refinement_answers if a]
             if answered:
                 generation_parts.append(f"User preferences: {', '.join(answered)}")
+
+        if wanted_moods:
+            generation_parts.append(f"Target moods (Plex sonic analysis): {', '.join(wanted_moods)}")
 
         generation_parts.append(f"\nSelect {track_count} tracks from this library:\n{track_list}")
 
@@ -356,6 +396,15 @@ def generate_playlist_stream(
             yield emit("error", {"message": message})
             return
 
+        if use_sonic:
+            yield emit("progress", {"step": "matching", "message": "Ordering tracks so they flow..."})
+            try:
+                distances = sonic.sonic_distances(media_client, [t.rating_key for t in matched_tracks])
+            except Exception as e:
+                logger.warning("Sonic distances failed: %s", e)
+                distances = {}
+            flow_moods = sonic.moods_for(t.rating_key for t in matched_tracks)
+            matched_tracks = sonic.order_by_flow(matched_tracks, flow_moods, distances)
         matched_tracks = spread_artists(matched_tracks)
 
         # Step 7: Generate narrative
@@ -380,7 +429,7 @@ def generate_playlist_stream(
         yield emit("progress", {"step": "complete", "message": "Playlist ready!"})
 
         # Track selection plus the narrative call(s)
-        calls = [response, *narrative_calls]
+        calls = [*mood_calls, response, *narrative_calls]
         token_count = sum(call.total_tokens for call in calls)
         estimated_cost = sum(call.estimated_cost() for call in calls)
         logger.info("Building GenerateResponse: tokens=%s, cost=%s", token_count, estimated_cost)
@@ -491,6 +540,8 @@ Guidelines:
 - Select tracks that fit the mood, era, style, and other aspects of the request
 - Vary the selection - don't pick too many tracks from the same album, or from the same artist unless the user asked for specific artists
 - Consider the flow of the playlist - how tracks will sound in sequence
+- Tracks may end in [brackets] with mood tags from the library's sonic analysis. They describe how the
+  track actually sounds: trust them over what you assume from the title, especially for unknown artists
 - If using a seed track, don't include the seed track itself in the results
 
 Return ONLY a JSON array like:

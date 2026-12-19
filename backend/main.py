@@ -95,7 +95,7 @@ from backend.models import (
 )
 from backend.plex_client import PlexClient as PlexClientInstance, get_plex_client, init_plex_client
 from backend.jellyfin_client import JellyfinClient, get_jellyfin_client, init_jellyfin_client
-from backend import genre_groups, library_cache, roon_export, scheduler
+from backend import genre_groups, library_cache, roon_export, scheduler, sonic
 from backend.model_catalog import CATALOG_BY_ID, MODEL_CATALOG
 from backend.llm_client import (
     TOKENS_PER_ALBUM,
@@ -149,6 +149,12 @@ async def lifespan(app: FastAPI):
     if genre_groups.update not in library_cache.after_sync:
         library_cache.after_sync.append(genre_groups.update)
     _update_genre_groups()
+
+    # Fork addition: Plex moods for mood-ranked candidates; refreshed after syncs at most ~daily
+    if sonic.sync_moods_if_due not in library_cache.after_sync:
+        library_cache.after_sync.append(sonic.sync_moods_if_due)
+    if library_cache.has_cached_tracks():
+        threading.Thread(target=sonic.sync_moods_if_due, name="mood-sync", daemon=True).start()
 
     # Re-sync after a schema migration, or when the cache holds another server's or music library's tracks
     # (e.g. MEDIA_SERVER or PLEX_MUSIC_LIBRARY changed). sync_library clears those tracks first.
@@ -376,6 +382,7 @@ async def health_check() -> HealthResponse:
         llm_configured=_is_llm_configured(config),
         media_server=config.media_server,
         roon=roon_export.status(),
+        sonic=sonic.status(),
     )
 
 
@@ -843,6 +850,16 @@ async def get_library_status() -> LibraryCacheStatusResponse:
         incremental_at=state["incremental_at"],
         interrupted=state["interrupted"],
     )
+
+
+@app.post("/api/moods/sync")
+async def sync_moods() -> dict:
+    """Fork addition: re-read Plex moods now (normally ~daily after a library sync)."""
+    media_client = get_current_media_client()
+    if not media_client or not hasattr(media_client, "get_mood_tags") or not media_client.is_connected():
+        raise HTTPException(status_code=400, detail="Moods need a connected Plex server")
+    threading.Thread(target=sonic.sync_moods, args=(media_client,), name="mood-sync", daemon=True).start()
+    return {"started": True}
 
 
 @app.post("/api/library/sync", response_model=SyncTriggerResponse)

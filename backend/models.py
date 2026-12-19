@@ -552,6 +552,7 @@ class HealthResponse(BaseModel):
     llm_configured: bool
     media_server: str = "plex"
     roon: dict = {}  # fork addition: Roon M3U8 export status
+    sonic: dict = {}  # fork addition: Plex mood cache status
 
 
 class ErrorResponse(BaseModel):

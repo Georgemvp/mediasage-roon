@@ -13,6 +13,14 @@
 > - Prompt analysis without genre groups offers the 30 *most used* genres instead of the first 30
 >   alphabetically, and generated playlists no longer play the same artist twice in a row.
 >
+> **Sonic-aware generation** (ideas from [MusicSeed](https://musicseed.org/), Plex Pass sonic analysis,
+> `backend/sonic.py`): the per-track Plex moods are cached (refreshed about daily, or
+> `POST /api/moods/sync`); the AI first maps a request to the library's own mood tags and the candidate
+> pool is ranked by them (25% random for discovery) instead of sampled blindly; the AI sees each
+> candidate's moods; a seed track's sonic neighbours (`/nearest`) are favoured; scheduled refreshes skip
+> the tracks of the previous run; and the final list is ordered so neighbouring tracks sound alike.
+> Without Plex moods everything falls back to upstream behaviour.
+>
 > Docker for Roon: mount the playlist folder at the same path it has on the Plex host, e.g.
 > `/Volumes/Music/_Playlists:/Volumes/Music/_Playlists`, and set `ROON_PLAYLIST_DIR` to that path.
 
