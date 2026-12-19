@@ -4,6 +4,18 @@
 [![GHCR](https://img.shields.io/badge/ghcr-ecwilsonaz%2Fmediasage-blue)](https://github.com/ecwilsonaz/mediasage/pkgs/container/mediasage)
 [![Python 3.14+](https://img.shields.io/badge/python-3.14+-blue.svg)](https://www.python.org/downloads/)
 
+> **This is a fork** ([Georgemvp/mediasage-roon](https://github.com/Georgemvp/mediasage-roon)) of
+> [ecwilsonaz/mediasage](https://github.com/ecwilsonaz/mediasage) that adds:
+> - **Roon**: every playlist saved to (or refreshed in) Plex is also written as an M3U8 into a Roon
+>   watched folder (`ROON_PLAYLIST_DIR`), so scheduled playlists show up in Roon too. See
+>   `backend/roon_export.py`.
+> - **Mistral** as a first-class AI provider (`MISTRAL_API_KEY`).
+> - Prompt analysis without genre groups offers the 30 *most used* genres instead of the first 30
+>   alphabetically, and generated playlists no longer play the same artist twice in a row.
+>
+> Docker for Roon: mount the playlist folder at the same path it has on the Plex host, e.g.
+> `/Volumes/Music/_Playlists:/Volumes/Music/_Playlists`, and set `ROON_PLAYLIST_DIR` to that path.
+
 **AI-powered playlists and album recommendations for Plex and Jellyfin—using only music you actually own.**
 
 MediaSage is a self-hosted web app that creates playlists and recommends albums by combining LLM intelligence with your Plex or Jellyfin music library. Every suggestion is guaranteed playable because it only considers music you have.
@@ -355,6 +367,7 @@ Environment variables are optional, for scripted or automated installs. A variab
 | `JELLYFIN_TOKEN` | Jellyfin API key |
 | `JELLYFIN_MUSIC_LIBRARY` | Jellyfin library name if not "Music" |
 | `GEMINI_API_KEY` | Google Gemini API key |
+| `MISTRAL_API_KEY` | Mistral API key |
 | `ANTHROPIC_API_KEY` | Anthropic API key |
 | `OPENAI_API_KEY` | OpenAI API key |
 | `LLM_PROVIDER` | Force provider: `gemini`, `anthropic`, `openai`, `ollama`, `custom` |
@@ -369,6 +382,9 @@ Environment variables are optional, for scripted or automated installs. A variab
 | `OLLAMA_URL` | Ollama server URL (default: `http://localhost:11434`) |
 | `OLLAMA_CONTEXT_WINDOW` | Override detected context window for Ollama (default: 32768) |
 | `CUSTOM_LLM_URL` | Custom OpenAI-compatible API base URL |
+| `ROON_PLAYLIST_DIR` | Also write every saved playlist as an M3U8 into this folder (inside a Roon watched folder). Mount it at the same path as on the Plex host |
+| `ROON_PATH_FROM` | Optional: path prefix as Plex reports it, rewritten to `ROON_PATH_TO` in the M3U8 |
+| `ROON_PATH_TO` | Optional: the same folder as seen from the Roon playlist folder's host |
 | `CUSTOM_LLM_API_KEY` | API key for custom provider (if required) |
 | `CUSTOM_LLM_MODEL` | Model name for the custom provider, used for analysis and generation |
 | `CUSTOM_CONTEXT_WINDOW` | Context window size for custom provider (default: 32768) |

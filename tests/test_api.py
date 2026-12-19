@@ -303,7 +303,7 @@ class TestCloudModelsEndpoint:
 
         assert response.status_code == 200
         providers = response.json()["providers"]
-        assert set(providers) == {"anthropic", "openai", "gemini"}
+        assert set(providers) == {"anthropic", "openai", "gemini", "mistral"}
         for catalog in providers.values():
             ids = [m["id"] for m in catalog["models"]]
             assert catalog["default_analysis"] in ids

@@ -116,7 +116,9 @@ def analyze_prompt(prompt: str) -> AnalyzePromptResponse:
         groups = genre_groups.snapshot()["groups"]
         genre_choices = [f"{group['name']} ({group['count']})" for group in groups]
     else:
-        genre_choices = [f"{g.name} ({g.count})" if g.count else g.name for g in available_genres[:30]]
+        # The stats are sorted by name; offer the most used genres, not the first 30 of the alphabet
+        most_used = sorted(available_genres, key=lambda g: -(g.count or 0))[:30]
+        genre_choices = [f"{g.name} ({g.count})" if g.count else g.name for g in most_used]
 
     # Build prompt with available filter context
     analysis_prompt = f"""User's playlist request: "{prompt}"

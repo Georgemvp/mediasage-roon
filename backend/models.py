@@ -138,7 +138,7 @@ class JellyfinConfig(BaseModel):
 class LLMConfig(BaseModel):
     """LLM provider settings."""
 
-    provider: Literal["anthropic", "openai", "gemini", "ollama", "custom"]
+    provider: Literal["anthropic", "openai", "gemini", "mistral", "ollama", "custom"]
     api_key: str = ""  # The active provider's key; optional for local providers
     api_keys: dict[str, str] = {}  # Keys saved in Settings, by provider (not from env vars)
     model_analysis: str
@@ -378,6 +378,7 @@ class SavePlaylistResponse(BaseModel):
     error: str | None = None
     tracks_added: int | None = None
     tracks_skipped: int | None = None
+    roon: dict | None = None  # fork addition: result of the Roon M3U8 export, when on
 
 
 # =============================================================================
@@ -440,6 +441,7 @@ class UpdatePlaylistResponse(BaseModel):
     playlist_url: str | None = None
     warning: str | None = None
     error: str | None = None
+    roon: dict | None = None  # fork addition: result of the Roon M3U8 export, when on
 
 
 class PlayQueueRequest(BaseModel):
@@ -549,6 +551,7 @@ class HealthResponse(BaseModel):
     plex_connected: bool
     llm_configured: bool
     media_server: str = "plex"
+    roon: dict = {}  # fork addition: Roon M3U8 export status
 
 
 class ErrorResponse(BaseModel):

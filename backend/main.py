@@ -95,7 +95,7 @@ from backend.models import (
 )
 from backend.plex_client import PlexClient as PlexClientInstance, get_plex_client, init_plex_client
 from backend.jellyfin_client import JellyfinClient, get_jellyfin_client, init_jellyfin_client
-from backend import genre_groups, library_cache, scheduler
+from backend import genre_groups, library_cache, roon_export, scheduler
 from backend.model_catalog import CATALOG_BY_ID, MODEL_CATALOG
 from backend.llm_client import (
     TOKENS_PER_ALBUM,
@@ -333,7 +333,7 @@ def _build_config_response(config, media_client) -> ConfigResponse:
         llm_configured=_is_llm_configured(config),
         llm_api_key_set=bool(config.llm.api_key),
         api_key_providers=[
-            p for p in ("anthropic", "openai", "gemini", "custom") if provider_api_key(p, config.llm.api_keys)
+            p for p in ("anthropic", "openai", "gemini", "mistral", "custom") if provider_api_key(p, config.llm.api_keys)
         ],
         model_analysis=analysis_model,
         model_generation=generation_model,
@@ -375,6 +375,7 @@ async def health_check() -> HealthResponse:
         plex_connected=media_client.is_connected() if media_client else False,
         llm_configured=_is_llm_configured(config),
         media_server=config.media_server,
+        roon=roon_export.status(),
     )
 
 
@@ -564,6 +565,7 @@ async def setup_validate_ai(request: ValidateAIRequest) -> ValidateAIResponse:
         "anthropic": "Anthropic (Claude)",
         "openai": "OpenAI (GPT)",
         "gemini": "Google (Gemini)",
+        "mistral": "Mistral",
         "ollama": "Ollama (Local)",
         "custom": "Custom (OpenAI-compatible)",
     }.get(provider, provider)
@@ -577,6 +579,12 @@ async def setup_validate_ai(request: ValidateAIRequest) -> ValidateAIResponse:
         elif provider == "openai":
             import openai
             client = openai.OpenAI(api_key=request.api_key)
+            await asyncio.to_thread(lambda: list(client.models.list()))
+
+        elif provider == "mistral":
+            import openai
+            from backend.llm_client import MISTRAL_BASE_URL
+            client = openai.OpenAI(api_key=request.api_key, base_url=MISTRAL_BASE_URL)
             await asyncio.to_thread(lambda: list(client.models.list()))
 
         elif provider == "anthropic":
@@ -738,7 +746,7 @@ async def update_configuration(request: UpdateConfigRequest) -> ConfigResponse:
 async def list_cloud_models() -> CloudModelsResponse:
     """List the cloud models offered in Settings, grouped by provider."""
     providers: dict[str, CloudProviderModels] = {}
-    for provider in ("anthropic", "openai", "gemini"):
+    for provider in ("anthropic", "openai", "gemini", "mistral"):
         models = [
             CloudModel(
                 id=m.id,

@@ -62,6 +62,10 @@ MODEL_DEFAULTS = {
         "analysis": "gemini-3.5-flash-lite",
         "generation": "gemini-3.5-flash-lite",
     },
+    "mistral": {
+        "analysis": "mistral-medium-latest",
+        "generation": "mistral-medium-latest",
+    },
     "ollama": {
         "analysis": "",  # Populated from Ollama API
         "generation": "",
@@ -165,6 +169,7 @@ _API_KEY_ENV = {
     "anthropic": "ANTHROPIC_API_KEY",
     "openai": "OPENAI_API_KEY",
     "gemini": "GEMINI_API_KEY",
+    "mistral": "MISTRAL_API_KEY",
     "custom": "CUSTOM_LLM_API_KEY",
 }
 
@@ -230,7 +235,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
     # Each provider has its own key, so switching providers never sends another provider's key
     api_keys = saved_api_keys(llm_yaml)
     provider = explicit_provider or next(
-        (p for p in ("gemini", "openai", "anthropic") if provider_api_key(p, api_keys)),
+        (p for p in ("gemini", "openai", "anthropic", "mistral") if provider_api_key(p, api_keys)),
         "gemini",  # Default
     )
     api_key = provider_api_key(provider, api_keys)

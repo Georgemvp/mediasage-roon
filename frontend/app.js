@@ -2460,13 +2460,17 @@ function hideSuccess() {
     document.getElementById('success-toast').classList.add('hidden');
 }
 
-function showSuccessModal(name, trackCount, playlistUrl, playlistId = null) {
+function showSuccessModal(name, trackCount, playlistUrl, playlistId = null, roon = null) {
     offerSchedule('schedule-after-save-btn', playlistId, name);
     const modal = document.getElementById('success-modal');
     const summary = document.getElementById('success-modal-summary');
     const openBtn = document.getElementById('open-in-plex-btn');
 
     summary.textContent = `"${name}" with ${trackCount} track${trackCount !== 1 ? 's' : ''} has been added to your Plex library.`;
+    // Fork addition: the playlist is also written for Roon when ROON_PLAYLIST_DIR is set
+    if (roon) {
+        summary.textContent += roon.written ? ' It is in Roon too.' : ` Writing it for Roon failed: ${roon.error || 'unknown error'}.`;
+    }
 
     if (playlistUrl) {
         openBtn.href = playlistUrl;
@@ -3506,7 +3510,7 @@ async function handleSavePlaylist() {
 
         if (response.success) {
             const trackCount = response.tracks_added || state.playlist.length;
-            showSuccessModal(name, trackCount, response.playlist_url, response.playlist_id);
+            showSuccessModal(name, trackCount, response.playlist_url, response.playlist_id, response.roon);
             // Invalidate playlist cache so newly created playlist shows in Update Existing picker
             state.plexPlaylists = [];
         } else {
@@ -6181,7 +6185,7 @@ function setupWizardEventListeners() {
             : document.getElementById('setup-ai-key')?.value.trim() || '';
 
         // Basic client-side validation
-        if (['gemini', 'anthropic', 'openai'].includes(provider) && !apiKey) {
+        if (['gemini', 'anthropic', 'openai', 'mistral'].includes(provider) && !apiKey) {
             setStepError('ai', 'API key is required');
             return;
         }

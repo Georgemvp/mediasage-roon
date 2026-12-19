@@ -16,6 +16,8 @@ import openai
 from backend.model_catalog import CATALOG_BY_ID
 from backend.models import LLMConfig, OllamaModel, OllamaModelInfo, OllamaModelsResponse, OllamaStatus
 
+MISTRAL_BASE_URL = "https://api.mistral.ai/v1"
+
 logger = logging.getLogger(__name__)
 
 _TIMEOUT_ERRORS = (httpx.TimeoutException, anthropic.APITimeoutError, openai.APITimeoutError)
@@ -93,6 +95,9 @@ class LLMClient:
                 api_key=config.api_key,
                 http_options=genai_types.HttpOptions(timeout=timeout * 1000),  # milliseconds
             )
+        elif config.provider == "mistral":
+            # Mistral's API is OpenAI-compatible
+            self._client = openai.OpenAI(api_key=config.api_key, base_url=MISTRAL_BASE_URL, timeout=timeout)
         elif config.provider == "custom":
             # Custom OpenAI-compatible endpoint
             self._client = openai.OpenAI(
@@ -304,6 +309,7 @@ class LLMClient:
             "anthropic": self._complete_anthropic,
             "openai": self._complete_openai,
             "custom": self._complete_openai,
+            "mistral": self._complete_openai,
             "gemini": self._complete_gemini,
             "ollama": self._complete_ollama,
         }.get(self.provider)
@@ -312,7 +318,7 @@ class LLMClient:
         if not model:
             # Otherwise the provider gets an empty model name and returns a cryptic error
             raise RuntimeError("No AI model is set. Choose one in Settings.")
-        cloud_names = {"anthropic": "Anthropic", "openai": "OpenAI", "gemini": "Gemini"}
+        cloud_names = {"anthropic": "Anthropic", "openai": "OpenAI", "gemini": "Gemini", "mistral": "Mistral"}
         if self.provider in cloud_names and not self.config.api_key:
             raise RuntimeError(f"No API key is set for {cloud_names[self.provider]}. Add one in Settings.")
 

@@ -3,6 +3,7 @@
 import json
 import logging
 import random
+import re
 import time
 from collections.abc import Generator
 from datetime import datetime
@@ -355,6 +356,8 @@ def generate_playlist_stream(
             yield emit("error", {"message": message})
             return
 
+        matched_tracks = spread_artists(matched_tracks)
+
         # Step 7: Generate narrative
         yield emit("progress", {"step": "narrative", "message": "Writing playlist narrative..."})
 
@@ -513,6 +516,21 @@ Return ONLY valid JSON:
 {"title": "Creative Title Here", "narrative": "Your brief narrative with 'song names' in single quotes..."}
 
 No markdown formatting, no explanations - just the JSON object."""
+
+
+def spread_artists(tracks: list[Track]) -> list[Track]:
+    """Reorder so the same artist never plays twice in a row where that can be avoided (fork addition).
+
+    Keeps the AI's order otherwise: each slot takes the earliest remaining track by a different artist.
+    """
+    def key(t: Track) -> str:
+        return re.split(r"[;,&]| feat\.? | with ", (t.artist or "").lower())[0].strip()
+
+    remaining, ordered = list(tracks), []
+    while remaining:
+        pick = next((i for i, t in enumerate(remaining) if not ordered or key(t) != key(ordered[-1])), 0)
+        ordered.append(remaining.pop(pick))
+    return ordered
 
 
 def _tracks_match(llm_artist: str, llm_title: str, library_track: Track) -> bool:

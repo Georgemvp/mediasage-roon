@@ -15,6 +15,7 @@ from plexapi.server import PlexServer
 from requests.exceptions import ConnectionError, Timeout
 from unidecode import unidecode
 
+from backend import roon_export
 from backend.media_client import BaseMediaClient
 from backend.models import PlexClientInfo, PlexPlaylistInfo, Track, normalize_server_url
 
@@ -713,16 +714,33 @@ class PlexClient(BaseMediaClient):
 
             playlist_url = self._build_playlist_url(playlist.ratingKey)
 
-            return {
+            result = {
                 "success": True,
                 "playlist_id": str(playlist.ratingKey),
                 "playlist_url": playlist_url,
                 "tracks_added": len(items),
                 "tracks_skipped": len(skipped_keys),
             }
+            self._mirror_to_roon(playlist, result)
+            return result
         except Exception as e:
             logger.exception("Failed to create playlist '%s'", name)
             return {"success": False, "error": str(e)}
+
+    SCRATCH_PLAYLIST = "MediaSage - Now Playing"
+
+    @classmethod
+    def _mirror_to_roon(cls, playlist: Any, result: dict[str, Any]) -> None:
+        """Also write the saved playlist to Roon's watched folder (fork addition; see roon_export.py)."""
+        if not roon_export.is_enabled() or getattr(playlist, "title", "") == cls.SCRATCH_PLAYLIST:
+            return
+        try:
+            playlist.reload()  # items() is cached on the object; we want the tracks as saved
+        except Exception as e:
+            logger.debug("Playlist reload before Roon export failed: %s", e)
+        export = roon_export.export_plex_playlist(playlist)
+        if export is not None:
+            result["roon"] = export
 
     _MOBILE_KEYWORDS = {"ios", "android", "iphone", "ipad", "ipod", "tvos"}
 
@@ -999,6 +1017,7 @@ class PlexClient(BaseMediaClient):
             }
             if warning:
                 result["warning"] = warning
+            self._mirror_to_roon(playlist, result)
             return result
         except Exception as e:
             logger.exception("Failed to update playlist '%s'", playlist_id)

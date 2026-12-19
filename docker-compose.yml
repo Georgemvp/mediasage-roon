@@ -34,6 +34,7 @@ services:
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - MISTRAL_API_KEY=${MISTRAL_API_KEY:-}
       - LLM_MODEL_ANALYSIS=${LLM_MODEL_ANALYSIS:-}
       - LLM_MODEL_GENERATION=${LLM_MODEL_GENERATION:-}
       - LLM_TIMEOUT=${LLM_TIMEOUT:-}
@@ -45,6 +46,11 @@ services:
       - CUSTOM_LLM_API_KEY=${CUSTOM_LLM_API_KEY:-}
       - CUSTOM_LLM_MODEL=${CUSTOM_LLM_MODEL:-}
       - CUSTOM_CONTEXT_WINDOW=${CUSTOM_CONTEXT_WINDOW:-}
+
+      # Roon: mirror saved playlists as M3U8 (also add the folder under volumes, at the same path)
+      - ROON_PLAYLIST_DIR=${ROON_PLAYLIST_DIR:-}
+      - ROON_PATH_FROM=${ROON_PATH_FROM:-}
+      - ROON_PATH_TO=${ROON_PATH_TO:-}
 
       # Library sync
       - LIBRARY_SYNC_HOURS=${LIBRARY_SYNC_HOURS:-}
