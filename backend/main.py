@@ -8,9 +8,10 @@ from datetime import datetime, timezone
 import random
 import re
 import threading
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import quote
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
@@ -97,7 +98,9 @@ from backend.models import (
 )
 from backend.plex_client import PlexClient as PlexClientInstance, get_plex_client, init_plex_client
 from backend.jellyfin_client import JellyfinClient, get_jellyfin_client, init_jellyfin_client
-from backend import dayparts, genre_groups, library_cache, roon_export, scheduler, seasons, sonic, weather
+from backend import (
+    audio, dayparts, genre_groups, library_cache, listening, roon_export, scheduler, seasons, sonic, weather,
+)
 from backend.model_catalog import CATALOG_BY_ID, MODEL_CATALOG
 from backend.llm_client import (
     TOKENS_PER_ALBUM,
@@ -157,6 +160,14 @@ async def lifespan(app: FastAPI):
         library_cache.after_sync.append(sonic.sync_moods_if_due)
     if library_cache.has_cached_tracks():
         threading.Thread(target=sonic.sync_moods_if_due, name="mood-sync", daemon=True).start()
+
+    # Fork addition: audio analyzer features (tempo, key, energy, sound vectors) and ListenBrainz listens
+    for hook in (audio.import_if_due, listening.after_library_sync):
+        if hook not in library_cache.after_sync:
+            library_cache.after_sync.append(hook)
+    if library_cache.has_cached_tracks():
+        threading.Thread(target=audio.import_if_due, name="audio-import", daemon=True).start()
+        threading.Thread(target=listening.sync, name="listen-sync", daemon=True).start()
 
     # Re-sync after a schema migration, or when the cache holds another server's or music library's tracks
     # (e.g. MEDIA_SERVER or PLEX_MUSIC_LIBRARY changed). sync_library clears those tracks first.
@@ -385,6 +396,8 @@ async def health_check() -> HealthResponse:
         media_server=config.media_server,
         roon=roon_export.status(),
         sonic=sonic.status(),
+        audio=audio.status(),
+        listening=listening.status(),
     )
 
 
@@ -915,6 +928,47 @@ async def sync_moods() -> dict:
     return {"started": True}
 
 
+@app.post("/api/audio/import")
+async def import_audio_features() -> dict:
+    """Fork addition: match the audio analyzer file to the library again (after replacing the file)."""
+    threading.Thread(target=audio.import_features, kwargs={"force": True}, name="audio-import", daemon=True).start()
+    return {"started": True}
+
+
+_listening_cache: dict[str, Any] = {}
+
+
+def _listening_overview() -> dict[str, Any]:
+    """Per scheduled playlist: how its current tracks were listened to, and how the previous run went."""
+    listening.sync()
+    media_client = get_current_media_client()
+    previous = listening.previous_reports()
+    playlists = {}
+    for schedule in scheduler.list_schedules():
+        current = None
+        if media_client and hasattr(media_client, "get_playlist_track_keys"):
+            try:
+                keys = media_client.get_playlist_track_keys(schedule["playlist_id"])
+                report = listening.playlist_report(keys, schedule.get("last_run_at") or schedule.get("created_at"))
+                current = {k: v for k, v in report.items() if not k.endswith("_keys")}
+            except Exception as e:
+                logger.warning("Listening report for %s failed: %s", schedule["playlist_title"], e)
+        playlists[schedule["id"]] = {"current": current, "previous": previous.get(schedule["id"])}
+    return {"status": listening.status(), "playlists": playlists}
+
+
+@app.get("/api/listening")
+async def listening_overview(fresh: bool = Query(False)) -> dict:
+    """Fork addition: ListenBrainz feedback per scheduled playlist (cached for 5 minutes)."""
+    if not listening.enabled():
+        return {"status": listening.status(), "playlists": {}}
+    cached = _listening_cache.get("data")
+    if fresh or not cached or time.time() - _listening_cache.get("at", 0) > 300:
+        cached = await asyncio.to_thread(_listening_overview)
+        _listening_cache.update(data=cached, at=time.time())
+    return cached
+
+
 @app.post("/api/library/sync", response_model=SyncTriggerResponse)
 async def trigger_library_sync(
     incremental: bool = Query(False, description="Only tracks added/changed since the last sync (Plex)"),
@@ -1182,6 +1236,7 @@ async def generate_playlist_sse(request: GenerateRequest) -> StreamingResponse:
             moment_daypart=request.moment_daypart,
             use_weather=request.use_weather,
             moment_auto=request.moment_auto,
+            energy_arc=request.energy_arc,
         )
 
     return StreamingResponse(

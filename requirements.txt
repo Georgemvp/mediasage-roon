@@ -157,3 +157,5 @@ websockets==15.0.1
     # via
     #   google-genai
     #   uvicorn
+numpy==2.5.5
+    # via -r requirements.in

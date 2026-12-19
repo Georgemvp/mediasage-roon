@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Export the RoonSage Analyzer's per-track audio analysis to a slim SQLite file for MediaSage.
+
+    python3 tools/export_analyzer_features.py SOURCE.db ~/mediasage-docker/data/analyzer-features.db
+
+SOURCE is the analyzer's `analyzer.db` (or a recovered copy). The output keeps only what MediaSage
+uses: identity (artist/title/album/duration), BPM + confidence, Camelot key, energy, valence,
+danceability, acousticness, instrumentalness, loudness, popularity, descriptive CLAP tags, the
+analyzer's mood scores, and the CLAP audio embedding (512 float32). Standard library only.
+MediaSage (backend/audio.py) matches these rows to Plex tracks by artist + title.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import sys
+
+EMBEDDING_MODEL = "clap-larger_clap_music_and_speech-v3"  # the v2 vectors live in another space
+
+# CLAP zero-shot tags that describe sound or feeling; genre and set-position tags are left out
+DESCRIPTIVE = {
+    "acoustic", "aggressive", "ambient", "anthemic", "atmospheric", "ballad", "bittersweet", "bouncy",
+    "breezy", "calm", "chill", "cinematic", "contemplative", "dark", "dreamy", "driving", "dynamic",
+    "early-morning", "emotional", "energetic", "epic", "ethereal", "feel-good", "focus", "fun", "funky",
+    "gentle", "golden hour", "groovy", "heavy", "high energy", "high-energy", "hypnotic", "intense",
+    "intimate", "introspective", "melancholic", "mellow", "melodic", "midnight", "minimal", "nostalgic",
+    "organic", "positive", "powerful", "psychedelic", "rhythmic", "romantic", "slow-dance", "soft energy",
+    "soft-energy", "soulful", "summer", "textural", "travel", "tropical", "upbeat", "uplifting", "warm",
+}
+
+
+def tag_name(tag: str) -> str:
+    return tag.replace("-", " ").strip().title()
+
+
+def main(src: str, dst: str) -> None:
+    s = sqlite3.connect(f"file:{src}?immutable=1", uri=True)
+    tmp = dst + ".tmp"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    d = sqlite3.connect(tmp)
+    d.execute("""CREATE TABLE features (
+        artist TEXT, title TEXT, album TEXT, duration REAL,
+        bpm REAL, bpm_conf REAL, camelot TEXT,
+        energy REAL, valence REAL, dance REAL, acoustic REAL, instrumental REAL,
+        loudness REAL, popularity INTEGER, tags TEXT, moods TEXT, embedding BLOB)""")
+    rows = 0
+    for r in s.execute("""SELECT artist, title, album, duration, bpm, bpm_confidence, camelot, energy,
+                                 attributes, loudness, popularity, tags, moods, embedding, embedding_model
+                          FROM track_features WHERE artist IS NOT NULL AND title IS NOT NULL"""):
+        (artist, title, album, duration, bpm, conf, camelot, energy, attrs, loud, pop, tags, moods, emb, model) = r
+        a = json.loads(attrs) if attrs else {}
+        arousal = a.get("arousal")
+        # The stored energy is mostly an RMS estimate; the CLAP arousal score follows perceived energy better
+        if arousal is not None and energy is not None:
+            energy = 0.65 * arousal + 0.35 * energy
+        elif arousal is not None:
+            energy = arousal
+        kept = sorted({tag_name(t) for t in (json.loads(tags) if tags else []) if t in DESCRIPTIVE})
+        d.execute("INSERT INTO features VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+            artist, title, album, duration, bpm, conf, camelot, energy,
+            a.get("valence"), a.get("danceability"), a.get("acousticness"), a.get("instrumentalness"),
+            loud, pop, json.dumps(kept) if kept else None, moods,
+            emb if model == EMBEDDING_MODEL and emb and len(emb) == 2048 else None,
+        ))
+        rows += 1
+    d.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    d.execute("INSERT INTO meta VALUES ('source', ?), ('rows', ?)", (os.path.abspath(src), rows))
+    d.commit()
+    d.close()
+    os.replace(tmp, dst)
+    print(f"{rows} tracks -> {dst}")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        sys.exit(__doc__)
+    main(sys.argv[1], sys.argv[2])

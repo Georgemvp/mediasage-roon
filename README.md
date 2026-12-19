@@ -38,6 +38,20 @@
 > `POST /api/dayparts/playlist` creates ONE playlist ("Dagdeelmix") with the schedule frequency `dayparts`:
 > it is refilled an hour before every daypart (05, 11, 17, 23 o'clock), so Roon shows a single playlist that
 > always fits the moment. `GET /api/dayparts` shows the current and coming daypart.
+>
+> **Audio analysis** (`backend/audio.py`): `tools/export_analyzer_features.py` turns a RoonSage Analyzer
+> database into `data/analyzer-features.db` (`AUDIO_FEATURES_DB`), matched to the library by artist + title
+> after every sync. It adds tempo, Camelot key, energy, valence and a CLAP sound vector per track: candidates
+> are described to the AI ("118 bpm, high energy, bright"), tracks that *sound* like the mood matches join the
+> pool, the analyzer's descriptive tags (Dreamy, Driving...) join the mood vocabulary, and the final order
+> avoids tempo jumps and key clashes and follows an energy arc (`energy_arc`: auto = by daypart, build, peak,
+> high, steady, wind_down, none). `POST /api/audio/import` re-reads the file.
+>
+> **Listening feedback** (`backend/listening.py`, `LISTENBRAINZ_USER`): listens scrobbled to ListenBrainz
+> show which tracks of a generated playlist were heard and which were skipped (passed over while it played in
+> order, or cut off before half way). Often skipped tracks stay out, played ones get a small bonus, tracks
+> played in the last 3 days wait, and the artists usually played at a weekday + daypart are a hint for that
+> moment. Refreshes also stay away from the last few runs (8 for a daypart mix). `GET /api/listening`.
 
 **AI-powered playlists and album recommendations for Plex and Jellyfin—using only music you actually own.**
 

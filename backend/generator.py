@@ -12,7 +12,7 @@ from backend.llm_client import get_llm_client
 from backend.models import GenerateResponse, Track
 from backend.plex_client import PlexQueryError
 from backend.config import get_current_media_client
-from backend import dayparts, library_cache, seasons, sonic, weather
+from backend import audio, dayparts, library_cache, listening, seasons, sonic, weather
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +115,7 @@ def _cached_track_to_model(cached: dict) -> Track:
         year=cached.get("year"),
         genres=cached.get("genres") or [],
         art_url=f"/api/art/{cached['rating_key']}",
+        user_rating=cached.get("user_rating"),
     )
 
 
@@ -205,6 +206,7 @@ def generate_playlist_stream(
     use_weather: bool = True,
     moment_auto: bool = False,
     now=None,
+    energy_arc: str = "auto",
 ) -> Generator[str, None, None]:
     """Generate a playlist with streaming progress updates.
 
@@ -267,6 +269,9 @@ def generate_playlist_stream(
         mood_calls: list = []
         wanted_moods: list[str] = []
         track_moods: dict[str, list[str]] = {}
+        track_feats: dict[str, dict] = {}
+        habit_artists: list[str] = []
+        arc = audio.arc_for(energy_arc, moment_daypart)
         use_sonic = using_cache and sonic.has_moods()
         try:
             if use_sonic:
@@ -288,20 +293,52 @@ def generate_playlist_stream(
                     wanted_moods, mood_response = sonic.choose_moods(llm_client, request_text, sonic.mood_vocabulary())
                     if mood_response is not None:
                         mood_calls.append(mood_response)
-                for key, n in sonic.mood_scores(wanted_moods).items():
+                mood_hits = sonic.mood_scores(wanted_moods)
+                for key, n in mood_hits.items():
                     scores[key] = scores.get(key, 0) + n
-                limit = max_tracks_to_ai if max_tracks_to_ai > 0 else 2000
-                filtered_tracks = sonic.rank_pool(pool, scores, limit, avoid=set(avoid_keys or []))
-                in_pool = {t.rating_key for t in filtered_tracks}
+                # Fork addition: tracks that *sound* like the mood matches count too (audio analyzer vectors)
+                if seed_track:
+                    sound_seeds = [seed_track.rating_key]
+                else:
+                    best = max(mood_hits.values(), default=0)
+                    sound_seeds = [k for k, n in mood_hits.items() if n >= max(1, best - 1)][:600]
+                if len(sound_seeds) >= (1 if seed_track else 5):
+                    for key, bonus in audio.similarity_scores(sound_seeds).items():
+                        scores[key] = scores.get(key, 0) + bonus
+                # Favourites (rated 4+ stars) a little higher
+                for t in pool:
+                    if (t.user_rating or 0) >= 8:
+                        scores[t.rating_key] = scores.get(t.rating_key, 0) + (1.0 if t.user_rating >= 9 else 0.75)
+                # What was played / skipped (ListenBrainz), and what is usually played at this moment
                 avoid = set(avoid_keys or [])
+                try:
+                    listening.sync()
+                    played, leave_out = listening.feedback()
+                    for key, delta in played.items():
+                        if key in scores or delta < 0:
+                            scores[key] = scores.get(key, 0) + delta
+                    avoid |= leave_out
+                    habit_artists = listening.moment_artists(moment_weekday, moment_daypart)
+                    if habit_artists:
+                        habits = {a.lower() for a in habit_artists}
+                        for t in pool:
+                            if t.artist.lower() in habits:
+                                scores[t.rating_key] = scores.get(t.rating_key, 0) + 0.75
+                except Exception as e:
+                    logger.warning("Listening feedback failed: %s", e)
+                limit = max_tracks_to_ai if max_tracks_to_ai > 0 else 2000
+                filtered_tracks = sonic.rank_pool(pool, scores, limit, avoid=avoid)
+                in_pool = {t.rating_key for t in filtered_tracks}
                 seasonal_extra = [t for t in seasons.keyword_tracks(pool, day, seasonal)
                                   if t.rating_key not in in_pool and t.rating_key not in avoid]
                 if seasonal_extra:
                     filtered_tracks = filtered_tracks + seasonal_extra
                     logger.info("Seasonal: %d extra tracks named after the moment", len(seasonal_extra))
                 track_moods = sonic.moods_for(t.rating_key for t in filtered_tracks)
-                logger.info("Sonic pool: %d of %d tracks, moods=%s, scored=%d, avoided=%d",
-                            len(filtered_tracks), len(pool), wanted_moods, len(scores), len(avoid_keys or []))
+                track_feats = audio.features_for(t.rating_key for t in filtered_tracks)
+                logger.info("Sonic pool: %d of %d tracks, moods=%s, scored=%d, avoided=%d, analysed=%d",
+                            len(filtered_tracks), len(pool), wanted_moods, len(scores), len(avoid),
+                            len(track_feats))
                 if wanted_moods:
                     yield emit("progress", {"step": "fetching",
                                             "message": "Leaning towards: " + ", ".join(wanted_moods).lower()})
@@ -338,7 +375,10 @@ def generate_playlist_stream(
 
         def track_line(i: int, t: Track) -> str:
             line = f"{i+1}. {t.artist} - {t.title} ({t.album}, {t.year or 'Unknown year'})"
-            mood_text = sonic.describe(track_moods.get(t.rating_key, []), wanted_moods)
+            mood_text = "; ".join(filter(None, [
+                sonic.describe(track_moods.get(t.rating_key, []), wanted_moods),
+                audio.describe(track_feats.get(t.rating_key)),
+            ]))
             return f"{line} [{mood_text}]" if mood_text else line
 
         track_list = "\n".join(track_line(i, t) for i, t in enumerate(filtered_tracks))
@@ -379,6 +419,11 @@ def generate_playlist_stream(
 
         if wanted_moods:
             generation_parts.append(f"Target moods (Plex sonic analysis): {', '.join(wanted_moods)}")
+        if arc:
+            generation_parts.append(f"Energy shape: {audio.ARCS[arc]}. Pick tracks whose energy covers that range.")
+        if habit_artists:
+            generation_parts.append(
+                "Artists the listener often plays at this moment (a hint, not a rule): " + ", ".join(habit_artists))
 
         generation_parts.append(f"\nSelect {track_count} tracks from this library:\n{track_list}")
 
@@ -449,13 +494,19 @@ def generate_playlist_stream(
 
         if use_sonic:
             yield emit("progress", {"step": "matching", "message": "Ordering tracks so they flow..."})
+            vectors = audio.embedding_distances([t.rating_key for t in matched_tracks])
             try:
-                distances, hoods = sonic.sonic_map(media_client, [t.rating_key for t in matched_tracks])
+                distances, hoods = sonic.sonic_map(media_client, [t.rating_key for t in matched_tracks],
+                                                   light={a for a, _ in vectors})
             except Exception as e:
                 logger.warning("Sonic distances failed: %s", e)
                 distances, hoods = {}, {}
             flow_moods = sonic.moods_for(t.rating_key for t in matched_tracks)
-            matched_tracks = sonic.order_by_flow(matched_tracks, flow_moods, distances, hoods)
+            keys = [t.rating_key for t in matched_tracks]
+            matched_tracks = sonic.order_by_flow(
+                matched_tracks, flow_moods, distances, hoods,
+                emb=vectors, feats=audio.features_for(keys), arc=arc,
+            )
         matched_tracks = spread_artists(matched_tracks)
 
         # Step 7: Generate narrative
@@ -598,8 +649,9 @@ Guidelines:
 - Select tracks that fit the mood, era, style, and other aspects of the request
 - Vary the selection - don't pick too many tracks from the same album, or from the same artist unless the user asked for specific artists
 - Consider the flow of the playlist - how tracks will sound in sequence
-- Tracks may end in [brackets] with mood tags from the library's sonic analysis. They describe how the
-  track actually sounds: trust them over what you assume from the title, especially for unknown artists
+- Tracks may end in [brackets] with mood tags and measurements from audio analysis (tempo in bpm,
+  low/mid/high energy, dark/bright, acoustic, instrumental). They describe how the track actually sounds:
+  trust them over what you assume from the title, especially for unknown artists
 - If using a seed track, don't include the seed track itself in the results
 
 Return ONLY a JSON array like:

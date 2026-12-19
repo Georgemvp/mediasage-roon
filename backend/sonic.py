@@ -27,7 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
-from backend import library_cache
+from backend import audio, library_cache
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +36,7 @@ SQL_CHUNK = 900                   # SQLite parameter limit is 999
 EXPLORE_SHARE = 0.25              # part of the pool that is random, so playlists don't calcify
 SEED_NEIGHBOURS = 600
 FLOW_NEIGHBOURS = 1000
+LIGHT_NEIGHBOURS = 150           # for tracks with an analyzer sound vector: only Plex' closest ones
 FLOW_WORKERS = 4
 
 _sync_lock = threading.Lock()
@@ -54,6 +55,15 @@ def _ensure(conn) -> None:
             PRIMARY KEY (rating_key, mood)
         );
         CREATE INDEX IF NOT EXISTS idx_track_moods_mood ON track_moods(mood);
+        CREATE TABLE IF NOT EXISTS audio_tags (
+            rating_key TEXT NOT NULL,
+            tag TEXT NOT NULL,
+            PRIMARY KEY (rating_key, tag)
+        );
+        -- Plex moods plus the audio analyzer's descriptive tags (backend/audio.py), read as one vocabulary
+        CREATE VIEW IF NOT EXISTS all_moods AS
+            SELECT rating_key, mood FROM track_moods
+            UNION SELECT rating_key, tag AS mood FROM audio_tags;
         CREATE TABLE IF NOT EXISTS mood_sync (
             id INTEGER PRIMARY KEY CHECK (id = 1),
             synced_at TEXT,
@@ -82,7 +92,7 @@ def mood_sync_state() -> dict[str, Any]:
 def has_moods() -> bool:
     conn = _conn()
     try:
-        return conn.execute("SELECT 1 FROM track_moods LIMIT 1").fetchone() is not None
+        return conn.execute("SELECT 1 FROM all_moods LIMIT 1").fetchone() is not None
     finally:
         conn.close()
 
@@ -158,7 +168,7 @@ def moods_for(rating_keys: Iterable[str]) -> dict[str, list[str]]:
             chunk = keys[i : i + SQL_CHUNK]
             marks = ",".join("?" * len(chunk))
             for row in conn.execute(
-                f"SELECT rating_key, mood FROM track_moods WHERE rating_key IN ({marks}) ORDER BY mood", chunk
+                f"SELECT rating_key, mood FROM all_moods WHERE rating_key IN ({marks}) ORDER BY mood", chunk
             ):
                 out.setdefault(row[0], []).append(row[1])
         return out
@@ -172,7 +182,7 @@ def mood_vocabulary() -> list[tuple[str, int]]:
     try:
         return [
             (row[0], row[1])
-            for row in conn.execute("SELECT mood, COUNT(*) AS n FROM track_moods GROUP BY mood ORDER BY n DESC, mood")
+            for row in conn.execute("SELECT mood, COUNT(*) AS n FROM all_moods GROUP BY mood ORDER BY n DESC, mood")
         ]
     finally:
         conn.close()
@@ -188,7 +198,7 @@ def mood_scores(moods: list[str]) -> dict[str, int]:
         return {
             row[0]: row[1]
             for row in conn.execute(
-                f"SELECT rating_key, COUNT(*) FROM track_moods WHERE mood IN ({marks}) GROUP BY rating_key", moods
+                f"SELECT rating_key, COUNT(*) FROM all_moods WHERE mood IN ({marks}) GROUP BY rating_key", moods
             )
         }
     finally:
@@ -289,12 +299,16 @@ def seed_neighbour_scores(media_client: Any, seed_key: str) -> dict[str, float]:
 # =============================================================================
 
 
-def sonic_map(media_client: Any, keys: list[str]) -> tuple[dict[tuple[str, str], float], dict[str, set[str]]]:
+def sonic_map(
+    media_client: Any, keys: list[str], light: set[str] | None = None,
+) -> tuple[dict[tuple[str, str], float], dict[str, set[str]]]:
     """(known pairwise sonic distances within keys, each track's sonic neighbourhood).
 
     Plex returns at most ~950 nearest tracks per track (asking for more or further changes nothing), so in a
     big library most pairs in a playlist are not each other's neighbours. Their neighbourhoods still tell how
     close they are: tracks that share many neighbours sit in the same region of Plex' sonic space.
+    Tracks in `light` have an analyzer sound vector, so only their closest neighbours are fetched (a
+    1000-neighbour request costs ~1 s, 150 about 0.05 s).
     """
     if not hasattr(media_client, "nearest") or len(keys) < 3:
         return {}, {}
@@ -302,7 +316,8 @@ def sonic_map(media_client: Any, keys: list[str]) -> tuple[dict[tuple[str, str],
 
     def one(key: str) -> tuple[str, list[tuple[str, float]]]:
         try:
-            return key, media_client.nearest(key, limit=FLOW_NEIGHBOURS)
+            limit = LIGHT_NEIGHBOURS if light and key in light else FLOW_NEIGHBOURS
+            return key, media_client.nearest(key, limit=limit)
         except Exception:
             return key, []
 
@@ -328,11 +343,21 @@ def _jaccard(a: set, b: set) -> float:
 
 def _distance(
     a: str, b: str, moods: dict[str, list[str]], sonic: dict[tuple[str, str], float],
-    hoods: dict[str, set[str]] | None = None,
+    hoods: dict[str, set[str]] | None = None, emb: dict[tuple[str, str], float] | None = None,
 ) -> float:
-    """Sonic distance where Plex knows it (< ~0.9); else shared sonic neighbours (0.9-1.5); else moods (1.5-2.5)."""
-    if (a, b) in sonic:
-        return sonic[(a, b)]
+    """How different two tracks sound, best source first.
+
+    Plex sonic distance (< ~0.9) and the audio analyzer's CLAP distance (random pair ~1.2) where known,
+    averaged when both are; else shared Plex neighbours (0.9-1.5); else moods (1.5-2.5).
+    """
+    d_plex = sonic.get((a, b))
+    d_emb = emb.get((a, b)) if emb else None
+    if d_plex is not None and d_emb is not None:
+        return 0.5 * (d_plex + min(d_emb, 1.5))
+    if d_plex is not None:
+        return d_plex
+    if d_emb is not None:
+        return min(d_emb, 2.0)
     mood_overlap = _jaccard(set(moods.get(a, ())), set(moods.get(b, ())))
     if hoods:
         shared = _jaccard(hoods.get(a, set()), hoods.get(b, set()))
@@ -346,19 +371,67 @@ def _distance(
 
 def order_by_flow(
     tracks: list[Any], moods: dict[str, list[str]], sonic: dict[tuple[str, str], float] | None = None,
-    hoods: dict[str, set[str]] | None = None,
+    hoods: dict[str, set[str]] | None = None, emb: dict[tuple[str, str], float] | None = None,
+    feats: dict[str, dict] | None = None, arc: str | None = None,
 ) -> list[Any]:
-    """Greedy path from the AI's opener: each next track is the closest remaining one."""
-    if len(tracks) < 3 or (not moods and not sonic and not hoods):
+    """Greedy path: each next track is the closest remaining one, counting rough transitions (tempo, key,
+    energy) and, with an energy arc, how far a track's energy is from where the arc wants to be.
+
+    Without an arc the AI's opener stays first; with one, the opener is the track whose energy fits the start.
+    """
+    if len(tracks) < 3 or (not moods and not sonic and not hoods and not emb and not feats):
         return list(tracks)
     sonic = sonic or {}
-    ordered, remaining = [tracks[0]], list(tracks[1:])
+    feats = feats or {}
+    erank = audio.energy_rank({k: f["energy"] for k, f in feats.items()
+                               if f.get("energy") is not None and k in {t.rating_key for t in tracks}})
+    use_arc = arc in audio.ARCS and len(erank) >= max(3, len(tracks) // 2)
+    n = len(tracks)
+
+    def arc_cost(key: str, position: int) -> float:
+        if not use_arc or key not in erank:
+            return 0.0
+        return audio.ARC_WEIGHT * abs(erank[key] - audio.arc_target(arc, position / max(n - 1, 1)))
+
+    keys = [t.rating_key for t in tracks]
+    step = [[0.0 if i == j else _distance(a, b, moods, sonic, hoods, emb)
+             + audio.transition_penalty(feats.get(a), feats.get(b)) for j, b in enumerate(keys)]
+            for i, a in enumerate(keys)]
+    fit = [[arc_cost(k, p) for p in range(n)] for k in keys]
+
+    def total(order: list[int]) -> float:
+        return (sum(fit[i][p] for p, i in enumerate(order))
+                + sum(step[a][b] for a, b in zip(order, order[1:])))
+
+    # Greedy start: each next track is the cheapest step from the last one
+    remaining = list(range(n))
+    first = min(remaining, key=lambda i: (fit[i][0] + 0.01 * i)) if use_arc else 0
+    order = [first]
+    remaining.remove(first)
     while remaining:
-        last = ordered[-1].rating_key
-        nxt = min(range(len(remaining)),
-                  key=lambda i: (_distance(last, remaining[i].rating_key, moods, sonic, hoods), i))
-        ordered.append(remaining.pop(nxt))
-    return ordered
+        last, position = order[-1], len(order)
+        nxt = min(remaining, key=lambda i: (step[last][i] + fit[i][position], i))
+        order.append(nxt)
+        remaining.remove(nxt)
+
+    # Then move single tracks elsewhere while that lowers the total, so no outlier is stranded at the end.
+    # Without an arc the AI's opener stays first.
+    lo = 0 if use_arc else 1
+    best = total(order)
+    for _ in range(20):
+        improved = False
+        for i in range(lo, n):
+            for j in range(lo, n):
+                if i == j:
+                    continue
+                trial = order[:i] + order[i + 1:]
+                trial.insert(j, order[i])
+                cost = total(trial)
+                if cost < best - 1e-9:
+                    order, best, improved = trial, cost, True
+        if not improved:
+            break
+    return [tracks[i] for i in order]
 
 
 def describe(moods: list[str], wanted: list[str], limit: int = 4) -> str:

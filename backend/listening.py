@@ -1,0 +1,377 @@
+"""Fork addition: learn from what is actually played (ListenBrainz).
+
+Roon (and most players) can scrobble to ListenBrainz. With LISTENBRAINZ_USER set, this module keeps a
+local copy of the listens, matched to library tracks, and turns it into feedback:
+
+- per generated playlist: which tracks were heard and which were skipped. A scrobble only exists once a
+  track played for a while, so a track that was passed over while the playlist played in order (an earlier
+  and a later track were heard, this one not) counts as skipped; so does a track cut off before half way;
+- per track: plays and skips, which nudge the candidate pool (often skipped -> left out, often played ->
+  a small bonus) - tracks played in the last days are left out so a playlist stays fresh;
+- per moment: the artists played most on, say, Friday evenings, as a hint for that moment's playlist.
+
+Optional and silent: without a user name, or when ListenBrainz is unreachable, nothing changes.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+import time
+from collections import Counter
+from datetime import datetime, timezone
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import httpx
+
+from backend import audio, library_cache
+
+logger = logging.getLogger(__name__)
+
+API = "https://api.listenbrainz.org/1"
+FIRST_SYNC_DAYS = 180
+SYNC_EVERY_S = 10 * 60
+MAX_PAGES = 40
+RECENT_DAYS = 3          # tracks played this recently stay out of new playlists
+SKIP_CUT = 0.5           # next track started before this share of the duration -> cut off
+
+_lock = threading.Lock()
+_last_sync = 0.0
+
+
+def user() -> str:
+    return (os.environ.get("LISTENBRAINZ_USER") or "").strip()
+
+
+def enabled() -> bool:
+    return bool(user())
+
+
+def _tz() -> ZoneInfo:
+    try:
+        return ZoneInfo(os.environ.get("TZ") or "UTC")
+    except Exception:
+        return ZoneInfo("UTC")
+
+
+# =============================================================================
+# Storage
+# =============================================================================
+
+
+def _ensure(conn) -> None:
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS listens (
+            listened_at INTEGER NOT NULL,
+            artist TEXT NOT NULL,
+            title TEXT NOT NULL,
+            duration_ms INTEGER,
+            rating_key TEXT,
+            PRIMARY KEY (listened_at, artist, title)
+        );
+        CREATE INDEX IF NOT EXISTS idx_listens_key ON listens(rating_key);
+        CREATE TABLE IF NOT EXISTS track_skips (
+            rating_key TEXT NOT NULL,
+            schedule_id TEXT NOT NULL,
+            playlist_since TEXT NOT NULL,
+            PRIMARY KEY (rating_key, schedule_id, playlist_since)
+        );
+        CREATE TABLE IF NOT EXISTS schedule_listening (
+            schedule_id TEXT PRIMARY KEY,
+            report TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS listen_sync (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            synced_at TEXT, newest INTEGER, total INTEGER, error TEXT
+        );
+    """)
+
+
+def _conn():
+    conn = library_cache.ensure_db_initialized()
+    _ensure(conn)
+    return conn
+
+
+# =============================================================================
+# Syncing
+# =============================================================================
+
+
+def _fetch(max_ts: int | None, client: httpx.Client) -> list[dict[str, Any]]:
+    params: dict[str, Any] = {"count": 100}
+    if max_ts:
+        params["max_ts"] = max_ts
+    r = client.get(f"{API}/user/{user()}/listens", params=params)
+    if r.status_code == 429:  # rate limited (a first sync reads many pages): wait for the window to reset
+        time.sleep(min(30, int(r.headers.get("X-RateLimit-Reset-In") or 10)))
+        r = client.get(f"{API}/user/{user()}/listens", params=params)
+    r.raise_for_status()
+    if int(r.headers.get("X-RateLimit-Remaining") or 10) <= 1:
+        time.sleep(min(30, int(r.headers.get("X-RateLimit-Reset-In") or 5)))
+    return r.json().get("payload", {}).get("listens", [])
+
+
+def _library_index(conn) -> dict[tuple[str, str], str]:
+    index: dict[tuple[str, str], str] = {}
+    for rk, artist, title in conn.execute("SELECT rating_key, artist, title FROM tracks"):
+        t = audio.norm_title(title)
+        index.setdefault((audio.norm_artist(artist), t), rk)
+        index.setdefault((audio.primary_artist(artist), t), rk)
+    return index
+
+
+def match_key(index: dict[tuple[str, str], str], artist: str, title: str) -> str | None:
+    t = audio.norm_title(title)
+    return index.get((audio.norm_artist(artist), t)) or index.get((audio.primary_artist(artist), t))
+
+
+def sync(force: bool = False) -> dict[str, Any]:
+    """Fetch new listens (all of the last FIRST_SYNC_DAYS the first time). Never raises."""
+    global _last_sync
+    if not enabled():
+        return {"success": False, "error": "LISTENBRAINZ_USER is not set"}
+    if not force and time.time() - _last_sync < SYNC_EVERY_S:
+        return {"success": True, "skipped": True}
+    if not _lock.acquire(blocking=False):
+        return {"success": True, "skipped": True}
+    try:
+        _last_sync = time.time()
+        conn = _conn()
+        try:
+            row = conn.execute("SELECT newest FROM listen_sync WHERE id = 1").fetchone()
+        finally:
+            conn.close()
+        newest = row[0] if row and row[0] else 0
+        floor = newest or int(time.time()) - FIRST_SYNC_DAYS * 86400
+        got: list[tuple] = []
+        max_ts = None
+        with httpx.Client(timeout=20, headers={"User-Agent": "MediaSage"}) as client:
+            for _ in range(MAX_PAGES):
+                page = _fetch(max_ts, client)
+                if not page:
+                    break
+                for listen in page:
+                    ts = listen.get("listened_at") or 0
+                    meta = listen.get("track_metadata") or {}
+                    if ts <= floor:
+                        continue
+                    info = meta.get("additional_info") or {}
+                    got.append((ts, meta.get("artist_name") or "", meta.get("track_name") or "",
+                                info.get("duration_ms") or ((info.get("duration") or 0) * 1000) or None))
+                max_ts = page[-1].get("listened_at")
+                if not max_ts or max_ts <= floor:
+                    break
+        conn = _conn()
+        try:
+            index = _library_index(conn)
+            conn.executemany(
+                "INSERT OR IGNORE INTO listens VALUES (?, ?, ?, ?, ?)",
+                [(ts, a, t, d, match_key(index, a, t)) for ts, a, t, d in got],
+            )
+            total = conn.execute("SELECT COUNT(*) FROM listens").fetchone()[0]
+            top = conn.execute("SELECT MAX(listened_at) FROM listens").fetchone()[0] or newest
+            conn.execute("INSERT OR REPLACE INTO listen_sync VALUES (1, ?, ?, ?, NULL)",
+                         (datetime.now(timezone.utc).isoformat(), top, total))
+            conn.commit()
+        finally:
+            conn.close()
+        if got:
+            logger.info("ListenBrainz: %d new listens (%d stored)", len(got), total)
+        return {"success": True, "new": len(got), "total": total}
+    except Exception as e:
+        logger.warning("ListenBrainz sync failed: %s", e)
+        try:
+            conn = _conn()
+            try:
+                conn.execute("INSERT OR IGNORE INTO listen_sync (id) VALUES (1)")
+                conn.execute("UPDATE listen_sync SET error = ? WHERE id = 1", (str(e)[:300],))
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception:
+            pass
+        return {"success": False, "error": str(e)}
+    finally:
+        _lock.release()
+
+
+def rematch() -> int:
+    """Match stored listens again (after a library sync added tracks). Returns how many gained a track."""
+    conn = _conn()
+    try:
+        index = _library_index(conn)
+        rows = conn.execute("SELECT listened_at, artist, title FROM listens WHERE rating_key IS NULL").fetchall()
+        updates = [(k, ts, a, t) for ts, a, t in rows if (k := match_key(index, a, t))]
+        conn.executemany("UPDATE listens SET rating_key = ? WHERE listened_at = ? AND artist = ? AND title = ?",
+                         updates)
+        conn.commit()
+        return len(updates)
+    finally:
+        conn.close()
+
+
+def after_library_sync() -> None:
+    if enabled():
+        try:
+            rematch()
+        except Exception:
+            logger.exception("Re-matching listens failed")
+
+
+# =============================================================================
+# Reading
+# =============================================================================
+
+
+def _listens(since: int = 0, until: int | None = None) -> list[tuple[int, str | None, int | None, str]]:
+    """(listened_at, rating_key, duration_ms, artist) in time order."""
+    conn = _conn()
+    try:
+        return [tuple(r) for r in conn.execute(
+            "SELECT listened_at, rating_key, duration_ms, artist FROM listens "
+            "WHERE listened_at > ? AND listened_at <= ? ORDER BY listened_at",
+            (since, until or 2**40),
+        )]
+    finally:
+        conn.close()
+
+
+def cut_short(listens: list[tuple]) -> set[int]:
+    """Indexes of listens that were followed by another track before SKIP_CUT of their duration."""
+    out = set()
+    for i in range(len(listens) - 1):
+        ts, _, duration, _ = listens[i][:4]
+        gap = listens[i + 1][0] - ts
+        if duration and 0 < gap < 3600 and gap < SKIP_CUT * duration / 1000:
+            out.add(i)
+    return out
+
+
+def playlist_report(keys: list[str], since: datetime | str | None, until: datetime | None = None) -> dict[str, Any]:
+    """How a playlist (its tracks in order) was listened to since it was made."""
+    if isinstance(since, str):
+        since = datetime.fromisoformat(since)
+    start = int(since.timestamp()) if since else int(time.time()) - 7 * 86400
+    end = int(until.timestamp()) if until else None
+    listens = _listens(start, end)
+    position = {k: i for i, k in enumerate(keys)}
+    cut = cut_short(listens)
+    heard_at: dict[str, int] = {}
+    cut_keys: set[str] = set()
+    for i, (ts, rk, _, _) in enumerate(listens):
+        if rk in position:
+            heard_at.setdefault(rk, ts)
+            if i in cut:
+                cut_keys.add(rk)
+    heard = [k for k in keys if k in heard_at]
+    # Played in order? Then tracks between the first and the last heard one that were not heard were skipped.
+    in_order = False
+    passed_over: list[str] = []
+    if len(heard) >= 3:
+        by_time = sorted(heard, key=lambda k: heard_at[k])
+        rising = sum(1 for a, b in zip(by_time, by_time[1:]) if position[b] > position[a])
+        in_order = rising >= 0.7 * (len(by_time) - 1)
+        if in_order:
+            lo, hi = min(position[k] for k in heard), max(position[k] for k in heard)
+            passed_over = [k for k in keys[lo:hi + 1] if k not in heard_at]
+    skipped = list(dict.fromkeys(passed_over + [k for k in heard if k in cut_keys]))
+    return {
+        "total": len(keys),
+        "heard": len(heard),
+        "skipped": len(skipped),
+        "in_order": in_order,
+        "heard_keys": heard,
+        "skipped_keys": skipped,
+        "last_heard": datetime.fromtimestamp(max(heard_at.values()), timezone.utc).isoformat() if heard_at else None,
+    }
+
+
+def record_report(schedule_id: str, since: str | None, report: dict[str, Any]) -> None:
+    """Store a finished playlist's report (before a refresh replaces it) and its skips."""
+    conn = _conn()
+    try:
+        conn.executemany("INSERT OR IGNORE INTO track_skips VALUES (?, ?, ?)",
+                         [(k, schedule_id, since or "") for k in report.get("skipped_keys", [])])
+        slim = {k: v for k, v in report.items() if not k.endswith("_keys")}
+        conn.execute("INSERT OR REPLACE INTO schedule_listening VALUES (?, ?, ?)",
+                     (schedule_id, json.dumps(slim), datetime.now(timezone.utc).isoformat()))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def previous_reports() -> dict[str, dict[str, Any]]:
+    conn = _conn()
+    try:
+        return {r[0]: json.loads(r[1]) for r in conn.execute("SELECT schedule_id, report FROM schedule_listening")}
+    finally:
+        conn.close()
+
+
+def feedback() -> tuple[dict[str, float], set[str]]:
+    """(score adjustment per track, tracks to leave out). Plays add a little, skips subtract more."""
+    if not enabled():
+        return {}, set()
+    conn = _conn()
+    try:
+        plays = Counter(dict(conn.execute(
+            "SELECT rating_key, COUNT(*) FROM listens WHERE rating_key IS NOT NULL GROUP BY rating_key")))
+        skips = Counter(dict(conn.execute("SELECT rating_key, COUNT(*) FROM track_skips GROUP BY rating_key")))
+        recent = {r[0] for r in conn.execute(
+            "SELECT DISTINCT rating_key FROM listens WHERE rating_key IS NOT NULL AND listened_at > ?",
+            (int(time.time()) - RECENT_DAYS * 86400,))}
+    finally:
+        conn.close()
+    scores: dict[str, float] = {}
+    leave_out = set(recent)
+    for key in set(plays) | set(skips):
+        p, s = plays.get(key, 0), skips.get(key, 0)
+        if s >= 2 and s > p:
+            leave_out.add(key)
+        scores[key] = 0.3 * min(p, 4) - 1.0 * s
+    return scores, leave_out
+
+
+def moment_artists(weekday: int | None, daypart: str | None, days: int = 120, limit: int = 8) -> list[str]:
+    """Artists played most at this weekday + daypart (at least 3 listens)."""
+    if not enabled() or weekday is None or not daypart:
+        return []
+    from backend import dayparts
+
+    tz = _tz()
+    counts: Counter = Counter()
+    for ts, _, _, artist in _listens(int(time.time()) - days * 86400):
+        if dayparts.at(datetime.fromtimestamp(ts, tz)) == (weekday, daypart):
+            counts[artist] += 1
+    return [a for a, n in counts.most_common(limit) if n >= 3]
+
+
+def status() -> dict[str, Any]:
+    if not enabled():
+        return {"enabled": False}
+    conn = _conn()
+    try:
+        row = conn.execute("SELECT * FROM listen_sync WHERE id = 1").fetchone()
+        matched = conn.execute("SELECT COUNT(*) FROM listens WHERE rating_key IS NOT NULL").fetchone()[0]
+        week = conn.execute("SELECT COUNT(*) FROM listens WHERE listened_at > ?",
+                            (int(time.time()) - 7 * 86400,)).fetchone()[0]
+        skips = conn.execute("SELECT COUNT(*) FROM track_skips").fetchone()[0]
+    finally:
+        conn.close()
+    return {
+        "enabled": True,
+        "user": user(),
+        "listens": row["total"] if row else 0,
+        "matched": matched,
+        "last_7_days": week,
+        "skips_recorded": skips,
+        "synced_at": row["synced_at"] if row else None,
+        "newest": datetime.fromtimestamp(row["newest"], timezone.utc).isoformat() if row and row["newest"] else None,
+        "error": row["error"] if row else None,
+    }
+

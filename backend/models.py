@@ -311,6 +311,8 @@ class GenerateRequest(BaseModel):
     use_weather: bool = True  # fork: weather forecast for that moment (backend/weather.py)
     moment_auto: bool = False  # fork: for the coming daypart at generation time (one rolling playlist)
     moment_title: bool = True  # fork: with moment_auto, scheduled runs rename the playlist "<name> · Vrijdagavond"
+    # fork: energy over the playlist (backend/audio.py); auto = by daypart for moment playlists, else none
+    energy_arc: Literal["auto", "none", "build", "wind_down", "peak", "high", "steady"] = "auto"
 
     @model_validator(mode="after")
     def check_flow(self) -> "GenerateRequest":
@@ -559,6 +561,8 @@ class HealthResponse(BaseModel):
     media_server: str = "plex"
     roon: dict = {}  # fork addition: Roon M3U8 export status
     sonic: dict = {}  # fork addition: Plex mood cache status
+    audio: dict = {}  # fork addition: audio analyzer features (backend/audio.py)
+    listening: dict = {}  # fork addition: ListenBrainz feedback (backend/listening.py)
 
 
 class ErrorResponse(BaseModel):

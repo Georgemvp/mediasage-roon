@@ -12,6 +12,8 @@ def _no_fork_env(monkeypatch):
     for var in ("MISTRAL_API_KEY", "ROON_PLAYLIST_DIR", "ROON_PATH_FROM", "ROON_PATH_TO"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("WEATHER", "off")  # no network in tests
+    monkeypatch.delenv("LISTENBRAINZ_USER", raising=False)
+    monkeypatch.setenv("AUDIO_FEATURES_DB", "/nonexistent/analyzer-features.db")
 
 
 @pytest.fixture
