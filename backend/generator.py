@@ -567,6 +567,7 @@ Given the user's original request and the track selections (with reasons), creat
    - Mentions 3-4 specific songs by name (use single quotes around song names, e.g. 'Skinny Love')
 
 Sound like a passionate music lover. Be concise.
+Write the title and narrative in the language of the user's request.
 
 Return ONLY valid JSON:
 {"title": "Creative Title Here", "narrative": "Your brief narrative with 'song names' in single quotes..."}
