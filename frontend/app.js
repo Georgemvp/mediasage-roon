@@ -97,7 +97,7 @@ const state = {
     excludedArtists: [],
     trackCount: 25,
     excludeLive: true,
-    maxTracksToAI: 500,  // 0 = no limit
+    maxTracksToAI: 2000,  // 0 = no limit (fork: 2000 - a mood-ranked pool this size gave clearly better playlists)
     minRating: 0,  // Plex 0-10 scale: 0 = any, 1 = half a star ... 10 = five stars
 
     // Results

@@ -262,7 +262,7 @@ class FilterPreviewRequest(BaseModel):
     artists: list[str] = []  # Only these artists
     exclude_artists: list[str] = []
     track_count: int = 25
-    max_tracks_to_ai: int = 500  # 0 = no limit
+    max_tracks_to_ai: int = 2000  # 0 = no limit (fork: was 500; bigger mood-ranked pools gave better playlists)
     min_rating: int = Field(0, ge=0, le=10)  # Plex 0-10 scale (half star = 1); 0 = any
     exclude_live: bool = True
     include_untagged: bool = False  # Also match tracks with no genre tag
@@ -304,7 +304,7 @@ class GenerateRequest(BaseModel):
     track_count: int = 25
     exclude_live: bool = True
     min_rating: int = Field(0, ge=0, le=10)  # Plex 0-10 scale (half star = 1); 0 = any
-    max_tracks_to_ai: int = 500  # 0 = no limit
+    max_tracks_to_ai: int = 2000  # 0 = no limit (fork: was 500; bigger mood-ranked pools gave better playlists)
 
     @model_validator(mode="after")
     def check_flow(self) -> "GenerateRequest":
