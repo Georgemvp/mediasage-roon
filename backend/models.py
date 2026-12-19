@@ -310,6 +310,7 @@ class GenerateRequest(BaseModel):
     moment_daypart: Literal["ochtend", "middag", "avond", "nacht"] | None = None  # fork: the part of that day
     use_weather: bool = True  # fork: weather forecast for that moment (backend/weather.py)
     moment_auto: bool = False  # fork: for the coming daypart at generation time (one rolling playlist)
+    moment_title: bool = True  # fork: with moment_auto, scheduled runs rename the playlist "<name> · Vrijdagavond"
 
     @model_validator(mode="after")
     def check_flow(self) -> "GenerateRequest":

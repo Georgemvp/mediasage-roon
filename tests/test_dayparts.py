@@ -123,9 +123,9 @@ def test_create_rolling_playlist(db, monkeypatch):
         time.sleep(0.02)
     assert dayparts.state()["error"] is None
     assert seen[0]["moment_auto"] is True and seen[0]["seasonal"] == "strong" and seen[0]["prompt"].endswith("soul")
-    media.create_playlist.assert_called_once_with("Dagdeelmix", ["1", "2"], "Vrijdagavond · n")
+    media.create_playlist.assert_called_once_with("Dagdeelmix · Vrijdagavond", ["1", "2"], "Vrijdagavond · n")
     [s] = dayparts.rolling_schedules()
-    assert s["frequency"] == "dayparts" and s["playlist_title"] == "Dagdeelmix"
+    assert s["frequency"] == "dayparts" and s["playlist_title"] == "Dagdeelmix · Vrijdagavond"
     assert s["cost_per_month"] == pytest.approx(0.02 * 4 * 365 / 12)
 
 
@@ -138,5 +138,34 @@ def test_scheduled_run_labels_the_moment(monkeypatch):
         yield 'event: complete\ndata: {"estimated_cost": 0.01, "narrative": "n", "moment_label": "Zondagmiddag"}\n\n'
 
     monkeypatch.setattr(scheduler, "generate_playlist_stream", stream)
-    _, narrative, _ = scheduler._generate(GenerateRequest(prompt="x", genres=[], decades=[], moment_auto=True))
-    assert narrative == "Zondagmiddag · n"
+    _, narrative, _, label = scheduler._generate(GenerateRequest(prompt="x", genres=[], decades=[], moment_auto=True))
+    assert narrative == "Zondagmiddag · n" and label == "Zondagmiddag"
+
+
+def test_moment_title():
+    assert scheduler.moment_title("Dagdeelmix", "Zaterdagavond") == "Dagdeelmix · Zaterdagavond"
+    assert scheduler.moment_title("Dagdeelmix · Zaterdagavond", "Zaterdagnacht") == "Dagdeelmix · Zaterdagnacht"
+    assert scheduler.moment_title("Mix · Thuis", "Maandagochtend") == "Mix · Thuis · Maandagochtend"
+
+
+def test_refresh_renames_rolling_playlist(db, monkeypatch):
+    s = scheduler.create_schedule(playlist_id="99", playlist_title="Dagdeelmix · Zaterdagavond", server_id="srv",
+                                  request={"prompt": "p", "genres": [], "decades": [], "moment_auto": True},
+                                  frequency="dayparts", hour=0, tz_name="Europe/Amsterdam")
+    media = MagicMock()
+    media.is_connected.return_value = True
+    media.get_machine_identifier.return_value = "srv"
+    media.get_playlists.return_value = [MagicMock(rating_key="99")]
+    media.get_playlist_track_keys.return_value = []
+    media.update_playlist.return_value = {"success": True, "tracks_added": 1}
+    monkeypatch.setattr(scheduler, "get_current_media_client", lambda: media)
+    monkeypatch.setattr(scheduler, "get_llm_client", lambda: object())
+    monkeypatch.setattr(scheduler, "_generate", lambda req, prev: (["1"], "Zaterdagnacht · n", 0.01, "Zaterdagnacht"))
+    scheduler._refresh(scheduler.get_schedule(s["id"]))
+    media.rename_playlist.assert_called_once_with("99", "Dagdeelmix · Zaterdagnacht")
+    assert scheduler.get_schedule(s["id"])["playlist_title"] == "Dagdeelmix · Zaterdagnacht"
+    # Switched off: the name stays
+    scheduler.update_request(s["id"], {"moment_title": False})
+    media.rename_playlist.reset_mock()
+    scheduler._refresh(scheduler.get_schedule(s["id"]))
+    media.rename_playlist.assert_not_called()

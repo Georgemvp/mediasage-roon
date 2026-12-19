@@ -171,7 +171,7 @@ def test_scheduled_refresh_avoids_current_tracks(monkeypatch):
         yield 'event: complete\ndata: {"estimated_cost": 0.01, "narrative": "n"}\n\n'
 
     monkeypatch.setattr(scheduler, "generate_playlist_stream", stream)
-    keys, _, _ = scheduler._generate(GenerateRequest(prompt="x", genres=[], decades=[]), ["1", "2"])
+    keys, _, _, _ = scheduler._generate(GenerateRequest(prompt="x", genres=[], decades=[]), ["1", "2"])
     assert keys == ["9"] and seen["avoid_keys"] == ["1", "2"]
 
 

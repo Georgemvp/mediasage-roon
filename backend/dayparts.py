@@ -129,7 +129,8 @@ def _generate(request: dict[str, Any]) -> tuple[list[str], str, float, str]:
 
     keys: list[str] = []
     complete: dict[str, Any] | None = None
-    for chunk in generate_playlist_stream(**request, save_to_history=False):
+    params = {k: v for k, v in request.items() if k not in ("moment_title",)}
+    for chunk in generate_playlist_stream(**params, save_to_history=False):
         event, _, data = chunk.partition("\ndata: ")
         if not data:
             continue
@@ -164,8 +165,10 @@ def _create(options: dict[str, Any]) -> None:
         max_tracks_to_ai=options.get("max_tracks_to_ai", 2000), min_rating=options.get("min_rating", 0),
         moment_auto=True,
     ).model_dump(exclude={"seed_track", "additional_notes"})
-    keys, narrative, cost, _ = _generate(request)
+    keys, narrative, cost, label = _generate(request)
     name = (options.get("title") or DEFAULT_TITLE).strip()
+    if label and request.get("moment_title", True):
+        name = f"{name} · {label}"
     saved = media_client.create_playlist(name, keys, narrative)
     if not saved.get("success"):
         raise RuntimeError(saved.get("error") or "saving the playlist failed")

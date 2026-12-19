@@ -6,6 +6,7 @@ while the app was down happen once. main.py calls run_due() every minute.
 """
 
 import json
+import re
 import logging
 import secrets
 import sqlite3
@@ -172,8 +173,17 @@ def update_schedule(
 EDITABLE_REQUEST_FIELDS = (
     "prompt", "genres", "decades", "include_untagged", "artists", "exclude_artists", "track_count",
     "exclude_live", "min_rating", "max_tracks_to_ai", "seasonal", "moment_weekday", "moment_daypart",
-    "use_weather", "moment_auto",
+    "use_weather", "moment_auto", "moment_title",
 )
+# Request fields that only steer the scheduler, not the generation
+_NOT_FOR_GENERATION = {"seed_track", "moment_title"}
+_MOMENT_SUFFIX = re.compile(r"\s·\s\S+(?:ochtend|middag|avond|nacht)$", re.IGNORECASE)
+
+
+def moment_title(current: str, label: str) -> str:
+    """'Dagdeelmix · Zaterdagavond' -> 'Dagdeelmix · Zondagochtend' (the base name is kept)."""
+    base = _MOMENT_SUFFIX.sub("", current).strip() or current
+    return f"{base} · {label}" if label else base
 
 
 def update_request(schedule_id: str, changes: dict[str, Any]) -> dict[str, Any] | None:
@@ -260,14 +270,16 @@ def claim(schedule_id: str, only_if_due: bool = False) -> bool:
 # =============================================================================
 
 
-def _generate(request: GenerateRequest, avoid_keys: list[str] | None = None) -> tuple[list[str], str, float]:
-    """Run a generation to the end. Returns (rating keys, narrative, estimated cost).
+def _generate(
+    request: GenerateRequest, avoid_keys: list[str] | None = None
+) -> tuple[list[str], str, float, str]:
+    """Run a generation to the end. Returns (rating keys, narrative, estimated cost, moment label or "").
 
     avoid_keys (fork addition): the playlist's current tracks, so a refresh brings new music.
     """
     rating_keys: list[str] = []
     complete: dict[str, Any] | None = None
-    params = request.model_dump(exclude={"seed_track"})
+    params = request.model_dump(exclude=_NOT_FOR_GENERATION)
     for chunk in generate_playlist_stream(**params, save_to_history=False, avoid_keys=avoid_keys):
         # Each chunk is one SSE event: "event: <name>\ndata: <json>\n\n"
         event, _, data = chunk.partition("\ndata: ")
@@ -285,7 +297,7 @@ def _generate(request: GenerateRequest, avoid_keys: list[str] | None = None) -> 
     narrative = complete.get("narrative") or ""
     if complete.get("moment_label"):
         narrative = f"{complete['moment_label']} · {narrative}"
-    return rating_keys, narrative, complete.get("estimated_cost") or 0.0
+    return rating_keys, narrative, complete.get("estimated_cost") or 0.0, complete.get("moment_label") or ""
 
 
 def _refresh(schedule: dict[str, Any]) -> tuple[int, float]:
@@ -307,7 +319,16 @@ def _refresh(schedule: dict[str, Any]) -> tuple[int, float]:
             previous = media_client.get_playlist_track_keys(schedule["playlist_id"])
         except Exception as e:
             logger.warning("Could not read the playlist's current tracks: %s", e)
-    rating_keys, narrative, cost = _generate(GenerateRequest(**schedule["request"]), previous)
+    request = GenerateRequest(**schedule["request"])
+    rating_keys, narrative, cost, label = _generate(request, previous)
+    # Fork addition: a rolling daypart playlist carries the moment in its name (Plex and the Roon file)
+    if request.moment_auto and request.moment_title and label:
+        new_title = moment_title(schedule["playlist_title"], label)
+        if new_title != schedule["playlist_title"]:
+            try:
+                rename(schedule["id"], new_title)
+            except Exception as e:
+                logger.warning("Renaming '%s' for the daypart failed: %s", schedule["playlist_title"], e)
     result = media_client.update_playlist(schedule["playlist_id"], rating_keys, "replace", narrative)
     if not result.get("success"):
         raise ScheduleError(f"Could not update the playlist: {result.get('error') or 'unknown error'}", cost)
