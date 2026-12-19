@@ -36,7 +36,8 @@ def tag_name(tag: str) -> str:
 
 
 def main(src: str, dst: str) -> None:
-    s = sqlite3.connect(f"file:{src}?immutable=1", uri=True)
+    # mode=ro, not immutable: the analyzer may be writing (WAL); run this on the same machine as the analyzer
+    s = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=30)
     tmp = dst + ".tmp"
     if os.path.exists(tmp):
         os.remove(tmp)

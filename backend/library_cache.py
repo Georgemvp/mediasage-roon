@@ -326,6 +326,34 @@ def get_sync_state() -> dict[str, Any]:
         conn.close()
 
 
+def set_user_rating(rating_key: str, rating: int | None) -> None:
+    """Fork addition: keep the cache in step after rating a track from MediaSage."""
+    conn = ensure_db_initialized()
+    try:
+        conn.execute("UPDATE tracks SET user_rating = ? WHERE rating_key = ?", (rating, rating_key))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def user_ratings(keys: list[str]) -> dict[str, int]:
+    """Fork addition: user ratings (0-10) of these tracks; unrated ones are left out."""
+    out: dict[str, int] = {}
+    conn = ensure_db_initialized()
+    try:
+        for i in range(0, len(keys), 900):
+            chunk = keys[i : i + 900]
+            marks = ",".join("?" * len(chunk))
+            for row in conn.execute(
+                f"SELECT rating_key, user_rating FROM tracks WHERE user_rating IS NOT NULL AND rating_key IN ({marks})",
+                chunk,
+            ):
+                out[row[0]] = row[1]
+        return out
+    finally:
+        conn.close()
+
+
 def get_cached_tracks() -> list[dict[str, Any]]:
     """Get all tracks from cache.
 
@@ -1481,3 +1509,13 @@ def delete_result(result_id: str) -> bool:
         return deleted
     finally:
         conn.close()
+
+
+def track_label(rating_key: str) -> str | None:
+    """Fork addition: "Artist - Title" of one cached track (for the logs)."""
+    conn = ensure_db_initialized()
+    try:
+        row = conn.execute("SELECT artist, title FROM tracks WHERE rating_key = ?", (str(rating_key),)).fetchone()
+    finally:
+        conn.close()
+    return f"{row[0]} - {row[1]}" if row else None

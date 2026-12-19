@@ -84,6 +84,12 @@ def _ensure(conn) -> None:
             report TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS track_bans (
+            rating_key TEXT NOT NULL,
+            schedule_id TEXT NOT NULL,
+            banned_at TEXT NOT NULL,
+            PRIMARY KEY (rating_key, schedule_id)
+        );
         CREATE TABLE IF NOT EXISTS listen_sync (
             id INTEGER PRIMARY KEY CHECK (id = 1),
             synced_at TEXT, newest INTEGER, total INTEGER, error TEXT
@@ -313,10 +319,40 @@ def previous_reports() -> dict[str, dict[str, Any]]:
         conn.close()
 
 
+def ban(rating_key: str, schedule_id: str = "*") -> None:
+    """Thumbs down: never again in this schedule's playlist ("*": in no playlist)."""
+    conn = _conn()
+    try:
+        conn.execute("INSERT OR REPLACE INTO track_bans VALUES (?, ?, ?)",
+                     (rating_key, schedule_id or "*", datetime.now(timezone.utc).isoformat()))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def unban(rating_key: str, schedule_id: str = "*") -> None:
+    conn = _conn()
+    try:
+        conn.execute("DELETE FROM track_bans WHERE rating_key = ? AND schedule_id = ?", (rating_key, schedule_id or "*"))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def banned(schedule_id: str | None = None) -> list[str]:
+    """Tracks with a thumbs down for this schedule, plus those banned everywhere."""
+    conn = _conn()
+    try:
+        return [r[0] for r in conn.execute(
+            "SELECT rating_key FROM track_bans WHERE schedule_id = '*' OR schedule_id = ?", (schedule_id or "*",))]
+    finally:
+        conn.close()
+
+
 def feedback() -> tuple[dict[str, float], set[str]]:
     """(score adjustment per track, tracks to leave out). Plays add a little, skips subtract more."""
     if not enabled():
-        return {}, set()
+        return {}, set(banned())
     conn = _conn()
     try:
         plays = Counter(dict(conn.execute(
@@ -328,7 +364,7 @@ def feedback() -> tuple[dict[str, float], set[str]]:
     finally:
         conn.close()
     scores: dict[str, float] = {}
-    leave_out = set(recent)
+    leave_out = set(recent) | set(banned())
     for key in set(plays) | set(skips):
         p, s = plays.get(key, 0), skips.get(key, 0)
         if s >= 2 and s > p:
@@ -375,3 +411,38 @@ def status() -> dict[str, Any]:
         "error": row["error"] if row else None,
     }
 
+
+
+def week_summary(schedules: list[dict[str, Any]], runs_by_schedule: dict[str, list[dict[str, Any]]],
+                 keys_by_schedule: dict[str, list[str]], days: int = 7) -> dict[str, Any]:
+    """What happened with the generated playlists in the last `days`: per playlist heard / skipped, and the
+    weekday + daypart at which mix tracks were played most."""
+    from backend import dayparts
+
+    since = int(time.time()) - days * 86400
+    listens = _listens(since)
+    tz = _tz()
+    per = []
+    moments: Counter = Counter()
+    all_keys: set[str] = set()
+    for s in schedules:
+        keys = set(keys_by_schedule.get(s["id"], []))
+        all_keys |= keys
+        heard = {rk for _, rk, _, _ in listens if rk in keys}
+        skipped = 0
+        for run in runs_by_schedule.get(s["id"], []):
+            if run.get("report") and run["run_at"] >= datetime.fromtimestamp(since, timezone.utc).isoformat():
+                skipped += run["report"].get("skipped") or 0
+        per.append({"id": s["id"], "name": s["playlist_title"], "heard": len(heard), "skipped": skipped})
+    for ts, rk, _, _ in listens:
+        if rk in all_keys:
+            weekday, part = dayparts.at(datetime.fromtimestamp(ts, tz))
+            moments[dayparts.label_nl(weekday, part)] += 1
+    best = moments.most_common(1)[0][0] if moments else None
+    return {
+        "days": days,
+        "listens": len(listens),
+        "from_mixes": sum(1 for _, rk, _, _ in listens if rk in all_keys),
+        "playlists": sorted(per, key=lambda p: -p["heard"]),
+        "best_moment": best,
+    }

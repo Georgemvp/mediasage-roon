@@ -623,6 +623,14 @@ class TestReportedCost:
         assert complete["token_count"] == 1100 + 800
         assert complete["estimated_cost"] == pytest.approx(selection.estimated_cost() + narrative.estimated_cost())
         assert save.call_args.kwargs["snapshot"]["estimated_cost"] == pytest.approx(complete["estimated_cost"])
+        # Fork addition: the run is logged in full under the run_id the complete event carries
+        from backend import runlog
+
+        run = runlog.read("runs", run_id=complete["run_id"])[0]
+        assert run["outcome"] == "ok" and run["request"]["prompt"] == "p"
+        assert [st["stage"] for st in run["stages"]] == ["context", "pool", "llm", "match", "flow", "narrative"]
+        assert run["tracks"][0]["title"] == "Fake Plastic Trees"
+        assert run["cost"] == pytest.approx(complete["estimated_cost"])
 
     def test_saved_request_keeps_refinement_questions(self, mock_plex_tracks):
         from backend.generator import generate_playlist_stream

@@ -160,7 +160,7 @@ def test_refresh_renames_rolling_playlist(db, monkeypatch):
     media.update_playlist.return_value = {"success": True, "tracks_added": 1}
     monkeypatch.setattr(scheduler, "get_current_media_client", lambda: media)
     monkeypatch.setattr(scheduler, "get_llm_client", lambda: object())
-    monkeypatch.setattr(scheduler, "_generate", lambda req, prev: (["1"], "Zaterdagnacht · n", 0.01, "Zaterdagnacht"))
+    monkeypatch.setattr(scheduler, "_generate", lambda req, prev, reasons=None, **_: (["1"], "Zaterdagnacht · n", 0.01, "Zaterdagnacht"))
     scheduler._refresh(scheduler.get_schedule(s["id"]))
     media.rename_playlist.assert_called_once_with("99", "Dagdeelmix · Zaterdagnacht")
     assert scheduler.get_schedule(s["id"])["playlist_title"] == "Dagdeelmix · Zaterdagnacht"

@@ -99,7 +99,8 @@ from backend.models import (
 from backend.plex_client import PlexClient as PlexClientInstance, get_plex_client, init_plex_client
 from backend.jellyfin_client import JellyfinClient, get_jellyfin_client, init_jellyfin_client
 from backend import (
-    audio, dayparts, genre_groups, library_cache, listening, roon_export, scheduler, seasons, sonic, weather,
+    audio, covers, dayparts, genre_groups, library_cache, listening, roon_control, roon_export, scheduler, seasons,
+    sonic, weather,
 )
 from backend.model_catalog import CATALOG_BY_ID, MODEL_CATALOG
 from backend.llm_client import (
@@ -119,6 +120,10 @@ from backend.generator import generate_playlist_stream
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+# Fork addition: the log also goes to data/logs/mediasage.log, next to the run logs (backend/runlog.py)
+from backend import runlog  # noqa: E402
+
+runlog.setup_file_logging()
 
 
 @asynccontextmanager
@@ -168,6 +173,7 @@ async def lifespan(app: FastAPI):
     if library_cache.has_cached_tracks():
         threading.Thread(target=audio.import_if_due, name="audio-import", daemon=True).start()
         threading.Thread(target=listening.sync, name="listen-sync", daemon=True).start()
+    roon_control.start()
 
     # Re-sync after a schema migration, or when the cache holds another server's or music library's tracks
     # (e.g. MEDIA_SERVER or PLEX_MUSIC_LIBRARY changed). sync_library clears those tracks first.
@@ -951,10 +957,172 @@ def _listening_overview() -> dict[str, Any]:
                 keys = media_client.get_playlist_track_keys(schedule["playlist_id"])
                 report = listening.playlist_report(keys, schedule.get("last_run_at") or schedule.get("created_at"))
                 current = {k: v for k, v in report.items() if not k.endswith("_keys")}
+                feats = audio.features_for(keys)
+                current["energy"] = [round(feats[k]["energy"], 2) if k in feats and feats[k].get("energy") is not None
+                                     else None for k in keys]
             except Exception as e:
                 logger.warning("Listening report for %s failed: %s", schedule["playlist_title"], e)
         playlists[schedule["id"]] = {"current": current, "previous": previous.get(schedule["id"])}
     return {"status": listening.status(), "playlists": playlists}
+
+
+class FeedbackRequest(BaseModel):
+    rating_key: str
+    vote: Literal["down", "up", "clear"]
+    schedule_id: str | None = None  # down: never again in this schedule's playlist (empty: in none)
+    remove_now: bool = True          # down: also take it out of the playlist right away
+
+
+@app.post("/api/feedback")
+async def track_feedback(request: FeedbackRequest) -> dict:
+    """Fork addition: thumbs up (Plex heart, weighs in as a favourite) or down (stays out; removed now)."""
+    media_client = get_current_media_client()
+    schedule = scheduler.get_schedule(request.schedule_id) if request.schedule_id else None
+    if request.schedule_id and not schedule:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    result: dict[str, Any] = {"vote": request.vote}
+    if request.vote == "down":
+        listening.ban(request.rating_key, request.schedule_id or "*")
+        if request.remove_now and schedule and media_client and hasattr(media_client, "remove_from_playlist"):
+            result["removed"] = await asyncio.to_thread(
+                media_client.remove_from_playlist, schedule["playlist_id"], request.rating_key)
+    elif request.vote == "up":
+        listening.unban(request.rating_key, request.schedule_id or "*")
+        if not media_client or not hasattr(media_client, "rate_track"):
+            raise HTTPException(status_code=400, detail="Rating needs Plex")
+        await asyncio.to_thread(media_client.rate_track, request.rating_key, 10)
+        library_cache.set_user_rating(request.rating_key, 10)
+    else:
+        listening.unban(request.rating_key, request.schedule_id or "*")
+        if media_client and hasattr(media_client, "rate_track"):
+            await asyncio.to_thread(media_client.rate_track, request.rating_key, None)
+            library_cache.set_user_rating(request.rating_key, None)
+    _listening_cache.clear()
+    runlog.write("votes", {"rating_key": request.rating_key, "vote": request.vote, "schedule_id": request.schedule_id,
+                           "schedule": schedule["playlist_title"] if schedule else None,
+                           "track": _track_label(request.rating_key), **result})
+    return result
+
+
+def _track_label(rating_key: str) -> str | None:
+    try:
+        return library_cache.track_label(rating_key)
+    except Exception:
+        return None
+
+
+@app.get("/api/logs/{kind}")
+async def run_logs(kind: str, limit: int = Query(50, ge=1, le=1000), schedule_id: str | None = None,
+                   run_id: str | None = None) -> dict:
+    """Fork addition: the run logs, newest first (runs, refreshes, feedback, votes, roon)."""
+    if kind not in {"runs", "refreshes", "feedback", "votes", "roon"}:
+        raise HTTPException(status_code=404, detail="Unknown log")
+    return {"records": runlog.read(kind, limit, schedule_id=schedule_id, run_id=run_id)}
+
+
+@app.get("/api/schedules/{schedule_id}/history")
+async def schedule_history(schedule_id: str) -> dict:
+    """Fork addition: the last runs of a schedule (moment, cost, duration, how they were listened to)."""
+    if not scheduler.get_schedule(schedule_id):
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    return {"runs": scheduler.history(schedule_id)}
+
+
+@app.get("/api/schedules/{schedule_id}/tracks")
+async def schedule_tracks(schedule_id: str) -> dict:
+    """Fork addition: the playlist's current tracks with why the AI picked them, tempo/key/energy, whether
+    they were heard or skipped, and votes."""
+    schedule = scheduler.get_schedule(schedule_id)
+    if not schedule:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    media_client = get_current_media_client()
+    if not media_client or not hasattr(media_client, "get_playlist_track_keys"):
+        raise HTTPException(status_code=503, detail="Media server not connected")
+    keys = await asyncio.to_thread(media_client.get_playlist_track_keys, schedule["playlist_id"])
+    report = listening.playlist_report(keys, schedule.get("last_run_at") or schedule.get("created_at"))
+    heard, skipped = set(report["heard_keys"]), set(report["skipped_keys"])
+    feats = audio.features_for(keys)
+    reasons = scheduler.latest_reasons(schedule_id)
+    banned = set(listening.banned(schedule_id))
+    ratings = library_cache.user_ratings(keys)
+    tracks = []
+    for key in keys:
+        f = feats.get(key) or {}
+        tracks.append({
+            "rating_key": key, "reason": reasons.get(key, ""),
+            "bpm": round(f["bpm"]) if f.get("bpm") and (f.get("bpm_conf") or 0) >= audio.BPM_CONFIDENT else None,
+            "camelot": f.get("camelot") if (f.get("bpm_conf") or 0) >= audio.BPM_CONFIDENT else None,
+            "energy": round(f["energy"], 2) if f.get("energy") is not None else None,
+            "heard": key in heard, "skipped": key in skipped, "banned": key in banned,
+            "favourite": (ratings.get(key) or 0) >= 8,
+        })
+    arc = (schedule["request"] or {}).get("energy_arc", "auto")
+    last = runlog.read("runs", 1, schedule_id=schedule_id)
+    if last:  # the arc that was actually used (auto resolves per daypart)
+        arc = next((st.get("arc") for st in last[0].get("stages", []) if st.get("stage") == "flow"), arc) or "none"
+    return {"tracks": tracks, "arc": arc}
+
+
+@app.get("/api/listening/week")
+async def listening_week(days: int = Query(7, ge=1, le=31)) -> dict:
+    """Fork addition: how the generated playlists were listened to lately (for a weekly summary)."""
+    def build() -> dict:
+        listening.sync()
+        schedules = scheduler.list_schedules()
+        runs = {s["id"]: scheduler.history(s["id"], limit=40) for s in schedules}
+        keys = {s["id"]: scheduler.recent_run_keys(s["id"], 40) for s in schedules}
+        return listening.week_summary(schedules, runs, keys, days)
+    return await asyncio.to_thread(build)
+
+
+@app.post("/api/schedules/{schedule_id}/cover")
+async def schedule_cover(schedule_id: str) -> dict:
+    """Fork addition: make the playlist's cover again from its current tracks."""
+    schedule = scheduler.get_schedule(schedule_id)
+    if not schedule:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    media_client = get_current_media_client()
+    keys = await asyncio.to_thread(media_client.get_playlist_track_keys, schedule["playlist_id"])
+    title = schedule["playlist_title"]
+    base = scheduler._MOMENT_SUFFIX.sub("", title).strip()
+    label = title[len(base):].strip(" ·") if title != base else ""
+    done = await asyncio.to_thread(covers.update, media_client, schedule["playlist_id"], keys,
+                                   label or base, base if label else "")
+    return {"updated": done}
+
+
+class RoonPlayRequest(BaseModel):
+    zone_id: str
+    schedule_id: str | None = None
+    title: str | None = None
+    shuffle: bool = False
+
+
+@app.get("/api/roon")
+async def roon_state() -> dict:
+    """Fork addition: Roon connection (as extension) and its zones."""
+    return roon_control.status()
+
+
+@app.post("/api/roon/play")
+async def roon_play(request: RoonPlayRequest) -> dict:
+    """Fork addition: play a generated playlist on a Roon zone."""
+    title = request.title
+    if request.schedule_id:
+        schedule = scheduler.get_schedule(request.schedule_id)
+        if not schedule:
+            raise HTTPException(status_code=404, detail="Schedule not found")
+        title = schedule["playlist_title"]
+    if not title:
+        raise HTTPException(status_code=400, detail="Name a schedule or a playlist title")
+    try:
+        await asyncio.to_thread(roon_control.play_playlist, request.zone_id, title, request.shuffle)
+    except RuntimeError as e:
+        runlog.write("roon", {"zone_id": request.zone_id, "title": title, "shuffle": request.shuffle, "ok": False,
+                              "error": str(e)})
+        raise HTTPException(status_code=409, detail=str(e))
+    runlog.write("roon", {"zone_id": request.zone_id, "title": title, "shuffle": request.shuffle, "ok": True})
+    return {"playing": title}
 
 
 @app.get("/api/listening")

@@ -9,6 +9,7 @@ import json
 import re
 import logging
 import secrets
+import time
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -247,20 +248,74 @@ def delete_schedule(schedule_id: str) -> bool:
 RECENT_RUNS = {"dayparts": 8, "daily": 4, "weekly": 2}
 
 
+_RUN_COLUMNS = {"label": "TEXT", "cost": "REAL", "duration_s": "REAL", "reasons": "TEXT", "report": "TEXT",
+                "run_id": "TEXT"}
+
+
 def _ensure_runs(conn: sqlite3.Connection) -> None:
     conn.execute("""CREATE TABLE IF NOT EXISTS schedule_runs (
         schedule_id TEXT NOT NULL, run_at TEXT NOT NULL, keys TEXT NOT NULL)""")
+    have = {row[1] for row in conn.execute("PRAGMA table_info(schedule_runs)")}
+    for column, kind in _RUN_COLUMNS.items():
+        if column not in have:
+            conn.execute(f"ALTER TABLE schedule_runs ADD COLUMN {column} {kind}")
 
 
-def record_run(schedule_id: str, keys: list[str], keep: int = 12) -> None:
+def record_run(schedule_id: str, keys: list[str], keep: int = 12, *, label: str = "", cost: float = 0.0,
+               duration_s: float | None = None, reasons: dict[str, str] | None = None, run_id: str = "") -> None:
+    """Remember a run: its tracks (to stay away from next time), the AI's reason per track, cost and duration."""
     with _db() as conn:
         _ensure_runs(conn)
-        conn.execute("INSERT INTO schedule_runs VALUES (?, ?, ?)", (schedule_id, _now().isoformat(), json.dumps(keys)))
+        conn.execute(
+            "INSERT INTO schedule_runs (schedule_id, run_at, keys, label, cost, duration_s, reasons, run_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (schedule_id, _now().isoformat(), json.dumps(keys), label, cost, duration_s, json.dumps(reasons or {}),
+             run_id),
+        )
         conn.execute(
             """DELETE FROM schedule_runs WHERE schedule_id = ? AND run_at NOT IN (
                    SELECT run_at FROM schedule_runs WHERE schedule_id = ? ORDER BY run_at DESC LIMIT ?)""",
             (schedule_id, schedule_id, keep),
         )
+
+
+def attach_report(schedule_id: str, report: dict[str, Any]) -> None:
+    """Store how the newest run was listened to (just before a refresh replaces it)."""
+    slim = {k: v for k, v in report.items() if not k.endswith("_keys")}
+    with _db() as conn:
+        _ensure_runs(conn)
+        conn.execute(
+            """UPDATE schedule_runs SET report = ? WHERE schedule_id = ? AND run_at = (
+                   SELECT MAX(run_at) FROM schedule_runs WHERE schedule_id = ?)""",
+            (json.dumps(slim), schedule_id, schedule_id),
+        )
+
+
+def history(schedule_id: str, limit: int = 12) -> list[dict[str, Any]]:
+    """Runs newest first: when, moment, tracks, cost, duration, and how it was listened to."""
+    with _db() as conn:
+        _ensure_runs(conn)
+        rows = conn.execute(
+            "SELECT * FROM schedule_runs WHERE schedule_id = ? ORDER BY run_at DESC LIMIT ?", (schedule_id, limit)
+        ).fetchall()
+    out = []
+    for row in rows:
+        r = dict(row)
+        out.append({
+            "run_at": r["run_at"], "label": r.get("label") or "", "tracks": len(json.loads(r["keys"])),
+            "cost": r.get("cost") or 0.0, "duration_s": r.get("duration_s"),
+            "report": json.loads(r["report"]) if r.get("report") else None,
+        })
+    return out
+
+
+def latest_reasons(schedule_id: str) -> dict[str, str]:
+    with _db() as conn:
+        _ensure_runs(conn)
+        row = conn.execute(
+            "SELECT reasons FROM schedule_runs WHERE schedule_id = ? ORDER BY run_at DESC LIMIT 1", (schedule_id,)
+        ).fetchone()
+    return json.loads(row[0]) if row and row[0] else {}
 
 
 def recent_run_keys(schedule_id: str, runs: int) -> list[str]:
@@ -303,7 +358,8 @@ def claim(schedule_id: str, only_if_due: bool = False) -> bool:
 
 
 def _generate(
-    request: GenerateRequest, avoid_keys: list[str] | None = None
+    request: GenerateRequest, avoid_keys: list[str] | None = None, reasons: dict[str, str] | None = None,
+    log_context: dict | None = None, info: dict | None = None,
 ) -> tuple[list[str], str, float, str]:
     """Run a generation to the end. Returns (rating keys, narrative, estimated cost, moment label or "").
 
@@ -312,7 +368,8 @@ def _generate(
     rating_keys: list[str] = []
     complete: dict[str, Any] | None = None
     params = request.model_dump(exclude=_NOT_FOR_GENERATION)
-    for chunk in generate_playlist_stream(**params, save_to_history=False, avoid_keys=avoid_keys):
+    for chunk in generate_playlist_stream(**params, save_to_history=False, avoid_keys=avoid_keys,
+                                          log_context=log_context):
         # Each chunk is one SSE event: "event: <name>\ndata: <json>\n\n"
         event, _, data = chunk.partition("\ndata: ")
         if not data:
@@ -322,8 +379,12 @@ def _generate(
             raise ScheduleError(data.get("message") or "Generation failed")
         if event == "tracks":
             rating_keys.extend(track["rating_key"] for track in data["batch"])
+        elif event == "narrative" and reasons is not None:
+            reasons.update(data.get("track_reasons") or {})
         elif event == "complete":
             complete = data
+            if info is not None:
+                info["run_id"] = data.get("run_id", "")
     if complete is None or not rating_keys:
         raise ScheduleError("Generation ended without a playlist")
     narrative = complete.get("narrative") or ""
@@ -332,8 +393,19 @@ def _generate(
     return rating_keys, narrative, complete.get("estimated_cost") or 0.0, complete.get("moment_label") or ""
 
 
-def _refresh(schedule: dict[str, Any]) -> tuple[int, float]:
-    """Regenerate the playlist and replace its tracks. Returns (track count, cost)."""
+def _latest_run_id(schedule_id: str) -> str:
+    with _db() as conn:
+        _ensure_runs(conn)
+        row = conn.execute("SELECT run_id FROM schedule_runs WHERE schedule_id = ? ORDER BY run_at DESC LIMIT 1",
+                           (schedule_id,)).fetchone()
+    return (row[0] if row else "") or ""
+
+
+def _refresh(schedule: dict[str, Any], detail: dict[str, Any] | None = None) -> tuple[int, float]:
+    """Regenerate the playlist and replace its tracks. Returns (track count, cost).
+
+    detail (fork addition) collects what happened, for the run log (data/logs/refreshes.jsonl)."""
+    detail = {} if detail is None else detail
     media_client = get_current_media_client()
     if not media_client or not media_client.is_connected():
         raise ScheduleError("Media server not connected")
@@ -359,15 +431,34 @@ def _refresh(schedule: dict[str, Any]) -> tuple[int, float]:
             listening.sync(force=True)
             report = listening.playlist_report(previous, schedule.get("last_run_at"))
             listening.record_report(schedule["id"], schedule.get("last_run_at"), report)
+            attach_report(schedule["id"], report)
+            # Fork addition: the report against the run that made those tracks (same run_id as runs.jsonl)
+            from backend import runlog
+
+            runlog.write("feedback", {"schedule_id": schedule["id"], "schedule": schedule["playlist_title"],
+                                      "run_id": _latest_run_id(schedule["id"]), "since": schedule.get("last_run_at"),
+                                      **report})
+            detail["previous_report"] = {k: v for k, v in report.items() if not k.endswith("_keys")}
             logger.info("'%s' since its last run: %d of %d heard, %d skipped", schedule["playlist_title"],
                         report["heard"], report["total"], report["skipped"])
         except Exception as e:
             logger.warning("Listening report for '%s' failed: %s", schedule["playlist_title"], e)
-    # ...and stays away from the tracks of the last few runs, not just the current one
-    avoid = list(dict.fromkeys(previous + recent_run_keys(
-        schedule["id"], RECENT_RUNS.get(schedule["frequency"], 2))))
+    # ...stays away from the tracks of the last few runs, not just the current one, and from thumbs-down tracks
+    recent = recent_run_keys(schedule["id"], RECENT_RUNS.get(schedule["frequency"], 2))
+    banned = listening.banned(schedule["id"])
+    avoid = list(dict.fromkeys(previous + recent + banned))
+    detail.update(previous=len(previous), recent_runs=len(recent), banned=len(banned), avoid=len(avoid))
     request = GenerateRequest(**schedule["request"])
-    rating_keys, narrative, cost, label = _generate(request, avoid)
+    started = time.monotonic()
+    reasons: dict[str, str] = {}
+    info: dict[str, Any] = {}
+    rating_keys, narrative, cost, label = _generate(
+        request, avoid, reasons,
+        log_context={"source": "schedule", "schedule_id": schedule["id"], "schedule": schedule["playlist_title"],
+                     "frequency": schedule["frequency"]},
+        info=info)
+    detail.update(run_id=info.get("run_id", ""), tracks=len(rating_keys), label=label,
+                  generate_s=round(time.monotonic() - started, 1))
     # Fork addition: a rolling daypart playlist carries the moment in its name (Plex and the Roon file)
     if request.moment_auto and request.moment_title and label:
         new_title = moment_title(schedule["playlist_title"], label)
@@ -379,7 +470,18 @@ def _refresh(schedule: dict[str, Any]) -> tuple[int, float]:
     result = media_client.update_playlist(schedule["playlist_id"], rating_keys, "replace", narrative)
     if not result.get("success"):
         raise ScheduleError(f"Could not update the playlist: {result.get('error') or 'unknown error'}", cost)
-    record_run(schedule["id"], rating_keys)
+    record_run(schedule["id"], rating_keys, label=label, cost=cost, duration_s=round(time.monotonic() - started, 1),
+               reasons={k: v for k, v in reasons.items() if k in set(rating_keys)}, run_id=info.get("run_id", ""))
+    # Fork addition: a cover made of the playlist's own album art (with the moment on it)
+    try:
+        from backend import covers
+
+        base = _MOMENT_SUFFIX.sub("", schedule["playlist_title"]).strip()
+        covers.update(media_client, schedule["playlist_id"], rating_keys, label or base, base if label else "")
+        detail["cover"] = True
+    except Exception as e:
+        logger.warning("Cover for '%s' failed: %s", schedule["playlist_title"], e)
+        detail["cover"] = f"failed: {e}"[:200]
     return result.get("tracks_added") or len(rating_keys), cost
 
 
@@ -393,8 +495,10 @@ def run_schedule(schedule_id: str) -> str:
         "next_run_at": _next_slot(schedule),
         "last_error": None,
     }
+    detail: dict[str, Any] = {}
+    started = time.monotonic()
     try:
-        track_count, cost = _refresh(schedule)
+        track_count, cost = _refresh(schedule, detail)
         fields.update(last_status="ok", last_track_count=track_count, failures=0, cost_per_run=cost)
         logger.info("Scheduled refresh of '%s': %d tracks, $%.4f", title, track_count, cost)
     except ScheduleSkipped as e:
@@ -411,6 +515,12 @@ def run_schedule(schedule_id: str) -> str:
         logger.warning("Scheduled refresh of '%s' failed (%d in a row): %s", title, failures, e)
     fields["total_cost"] = schedule["total_cost"] + cost
     _write(schedule_id, fields)
+    # Fork addition: one line per refresh, with what went into it and how it ended
+    from backend import runlog
+
+    runlog.write("refreshes", {"schedule_id": schedule_id, "schedule": title, "outcome": fields["last_status"],
+                               "error": fields.get("last_error"), "cost": cost, "failures": fields.get("failures"),
+                               "duration_s": round(time.monotonic() - started, 1), **detail})
     return fields["last_status"]
 
 

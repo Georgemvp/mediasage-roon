@@ -52,6 +52,22 @@
 > order, or cut off before half way). Often skipped tracks stay out, played ones get a small bonus, tracks
 > played in the last 3 days wait, and the artists usually played at a weekday + daypart are a hint for that
 > moment. Refreshes also stay away from the last few runs (8 for a daypart mix). `GET /api/listening`.
+>
+> **Insight and control**: each run is kept with its moment, cost, duration, the AI's reason per track and how
+> it was listened to (`GET /api/schedules/{id}/history`, `/tracks`); `POST /api/feedback` gives a thumbs up
+> (Plex rating 10) or down (never again in that playlist, removed now); `GET /api/listening/week` summarises the
+> week. Refreshed playlists get a cover from their own album art with the moment on it (`backend/covers.py`).
+> `PLAYLIST_LANGUAGE` (e.g. `Dutch`) fixes the language of titles, narratives and reasons. With Roon,
+> MediaSage registers as an extension (enable once in Roon: Settings -> Extensions; `ROON_CORE_HOST`,
+> `ROON_CORE_PORT`, `ROON_CONTROL=off`) and `POST /api/roon/play` starts a playlist on a zone.
+>
+> **Run logs** (`backend/runlog.py`, in `data/logs/` or `LOG_DIR`): every generation writes one JSON line to
+> `runs.jsonl` with its request, moment, weather, energy arc, each stage with timings (pool and moods, listening
+> feedback, LLM tokens, matched and unmatched picks, transition quality) and the tracks with reason, tempo, key
+> and energy. `refreshes.jsonl` has one line per scheduled refresh, `feedback.jsonl` the listening report of the
+> run it replaces (same `run_id`), `votes.jsonl` and `roon.jsonl` the thumbs and plays; the ordinary log goes to
+> `mediasage.log`. `GET /api/logs/{kind}` reads them; `python3 tools/analyse_runs.py` sums them up (skip rate
+> by position, energy, tempo, arc and moment; slow stages; unmatched AI picks) to see what to tune next.
 
 **AI-powered playlists and album recommendations for Plex and Jellyfin—using only music you actually own.**
 

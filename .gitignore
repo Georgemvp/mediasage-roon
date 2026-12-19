@@ -88,3 +88,4 @@ temp/
 *.tmp
 .archive/
 specs/
+data/logs/

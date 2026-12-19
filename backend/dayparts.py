@@ -172,6 +172,13 @@ def _create(options: dict[str, Any]) -> None:
     saved = media_client.create_playlist(name, keys, narrative)
     if not saved.get("success"):
         raise RuntimeError(saved.get("error") or "saving the playlist failed")
+    try:
+        from backend import covers
+
+        base = (options.get("title") or DEFAULT_TITLE).strip()
+        covers.update(media_client, str(saved.get("playlist_id")), keys, label or base, base if label else "")
+    except Exception as e:
+        logger.warning("Cover for the daypart playlist failed: %s", e)
     scheduler.create_schedule(
         playlist_id=str(saved["playlist_id"]), playlist_title=name, server_id=media_client.get_machine_identifier(),
         request=request, frequency="dayparts", hour=0, weekday=0,

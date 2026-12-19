@@ -383,6 +383,43 @@ class PlexClient(BaseMediaClient):
             raise RuntimeError(self._error or "Plex not connected")
         self._server.fetchItem(int(playlist_id)).editTitle(title)
 
+    def album_art(self, album_key: str, size: int = 300) -> bytes | None:
+        """Fork addition: an album's cover, scaled by Plex (None if it has none)."""
+        if not self._server:
+            return None
+        url = self._server.url(
+            f"/photo/:/transcode?width={size}&height={size}&minSize=1&upscale=1"
+            f"&url=/library/metadata/{album_key}/thumb", includeToken=True)
+        try:
+            r = self._server._session.get(url, timeout=20)
+            return r.content if r.ok and r.content else None
+        except Exception:
+            return None
+
+    def upload_playlist_poster(self, playlist_id: str, path: str) -> None:
+        """Fork addition: set a playlist's cover image."""
+        if not self._server:
+            raise RuntimeError(self._error or "Plex not connected")
+        self._server.fetchItem(int(playlist_id)).uploadPoster(filepath=path)
+
+    def rate_track(self, rating_key: str, rating: float | None) -> None:
+        """Fork addition: set a track's user rating (0-10; 10 is a heart in Plexamp), None clears it."""
+        if not self._server:
+            raise RuntimeError(self._error or "Plex not connected")
+        self._server.fetchItem(int(rating_key)).rate(rating)
+
+    def remove_from_playlist(self, playlist_id: str, rating_key: str) -> bool:
+        """Fork addition: take one track out of a playlist. False if it was not in it."""
+        if not self._server:
+            raise RuntimeError(self._error or "Plex not connected")
+        playlist = self._server.fetchItem(int(playlist_id))
+        items = [t for t in playlist.items() if str(t.ratingKey) == str(rating_key)]
+        if not items:
+            return False
+        playlist.removeItems(items)
+        self._mirror_to_roon(playlist, {})  # keep the Roon file in step
+        return True
+
     def delete_playlist(self, playlist_id: str) -> bool:
         """Fork addition: delete a playlist. False when it was already gone."""
         if not self._server:
