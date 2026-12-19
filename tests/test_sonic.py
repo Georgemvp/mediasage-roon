@@ -183,3 +183,20 @@ def test_song_key_ignores_versions():
     c = Track(rating_key="3", title="Glad Tidings - Live", artist="Van Morrison, Band", album="M", duration_ms=1)
     d = Track(rating_key="4", title="Moondance", artist="Van Morrison", album="M", duration_ms=1)
     assert song_key(a) == song_key(b) == song_key(c) != song_key(d)
+
+
+def test_flow_uses_shared_neighbours_before_moods():
+    tracks = [track(k) for k in "abc"]
+    moods = {"a": ["Warm"], "b": ["Warm"], "c": ["Cold"]}
+    # b shares moods with a, but c shares sonic neighbours with a: sound beats mood tags
+    hoods = {"a": {"x", "y", "z"}, "b": {"q"}, "c": {"x", "y", "w"}}
+    assert [t.rating_key for t in sonic.order_by_flow(tracks, moods, {}, hoods)] == ["a", "c", "b"]
+    assert sonic._distance("a", "c", moods, {}, hoods) < 1.5 <= sonic._distance("a", "b", moods, {}, hoods)
+    assert sonic._distance("a", "b", {}, {}, {}) == 2.6
+
+
+def test_sonic_map_returns_neighbourhoods():
+    plex = FakePlex({}, {"a": [("b", 0.3), ("z", 0.1)], "b": [("a", 0.2)], "c": [("z", 0.4)]})
+    d, hoods = sonic.sonic_map(plex, ["a", "b", "c"])
+    assert d == {("a", "b"): 0.2, ("b", "a"): 0.2}
+    assert hoods == {"a": {"b", "z"}, "b": {"a"}, "c": {"z"}}

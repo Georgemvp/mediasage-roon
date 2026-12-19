@@ -450,12 +450,12 @@ def generate_playlist_stream(
         if use_sonic:
             yield emit("progress", {"step": "matching", "message": "Ordering tracks so they flow..."})
             try:
-                distances = sonic.sonic_distances(media_client, [t.rating_key for t in matched_tracks])
+                distances, hoods = sonic.sonic_map(media_client, [t.rating_key for t in matched_tracks])
             except Exception as e:
                 logger.warning("Sonic distances failed: %s", e)
-                distances = {}
+                distances, hoods = {}, {}
             flow_moods = sonic.moods_for(t.rating_key for t in matched_tracks)
-            matched_tracks = sonic.order_by_flow(matched_tracks, flow_moods, distances)
+            matched_tracks = sonic.order_by_flow(matched_tracks, flow_moods, distances, hoods)
         matched_tracks = spread_artists(matched_tracks)
 
         # Step 7: Generate narrative

@@ -289,47 +289,74 @@ def seed_neighbour_scores(media_client: Any, seed_key: str) -> dict[str, float]:
 # =============================================================================
 
 
-def sonic_distances(media_client: Any, keys: list[str]) -> dict[tuple[str, str], float]:
-    """Known pairwise sonic distances within `keys` (Plex only returns each track's nearest neighbours)."""
+def sonic_map(media_client: Any, keys: list[str]) -> tuple[dict[tuple[str, str], float], dict[str, set[str]]]:
+    """(known pairwise sonic distances within keys, each track's sonic neighbourhood).
+
+    Plex returns at most ~950 nearest tracks per track (asking for more or further changes nothing), so in a
+    big library most pairs in a playlist are not each other's neighbours. Their neighbourhoods still tell how
+    close they are: tracks that share many neighbours sit in the same region of Plex' sonic space.
+    """
     if not hasattr(media_client, "nearest") or len(keys) < 3:
-        return {}
+        return {}, {}
     wanted = set(keys)
 
-    def one(key: str) -> list[tuple[str, str, float]]:
+    def one(key: str) -> tuple[str, list[tuple[str, float]]]:
         try:
-            return [(key, other, d) for other, d in media_client.nearest(key, limit=FLOW_NEIGHBOURS) if other in wanted]
+            return key, media_client.nearest(key, limit=FLOW_NEIGHBOURS)
         except Exception:
-            return []
+            return key, []
 
     out: dict[tuple[str, str], float] = {}
+    hoods: dict[str, set[str]] = {}
     with ThreadPoolExecutor(max_workers=FLOW_WORKERS) as pool:
-        for pairs in pool.map(one, keys):
-            for a, b, d in pairs:
-                out[(a, b)] = out[(b, a)] = min(d, out.get((a, b), d))
-    return out
+        for key, neighbours in pool.map(one, keys):
+            hoods[key] = {other for other, _ in neighbours}
+            for other, d in neighbours:
+                if other in wanted:
+                    out[(key, other)] = out[(other, key)] = min(d, out.get((key, other), d))
+    return out, hoods
 
 
-def _distance(a: str, b: str, moods: dict[str, list[str]], sonic: dict[tuple[str, str], float]) -> float:
+def sonic_distances(media_client: Any, keys: list[str]) -> dict[tuple[str, str], float]:
+    """Known pairwise sonic distances within `keys`."""
+    return sonic_map(media_client, keys)[0]
+
+
+def _jaccard(a: set, b: set) -> float:
+    return len(a & b) / len(a | b) if a and b else 0.0
+
+
+def _distance(
+    a: str, b: str, moods: dict[str, list[str]], sonic: dict[tuple[str, str], float],
+    hoods: dict[str, set[str]] | None = None,
+) -> float:
+    """Sonic distance where Plex knows it (< ~0.9); else shared sonic neighbours (0.9-1.5); else moods (1.5-2.5)."""
     if (a, b) in sonic:
         return sonic[(a, b)]
-    ma, mb = set(moods.get(a, ())), set(moods.get(b, ()))
-    if not ma or not mb:
-        return 1.2
-    # Not among each other's nearest tracks, so further than any known distance; mood overlap ranks them
-    return 1.0 + (1 - len(ma & mb) / len(ma | mb))
+    mood_overlap = _jaccard(set(moods.get(a, ())), set(moods.get(b, ())))
+    if hoods:
+        shared = _jaccard(hoods.get(a, set()), hoods.get(b, set()))
+        if shared > 0:
+            # ~0.25 overlap is about as close as two non-neighbours get; moods break near-ties
+            return 0.9 + 0.6 * (1 - min(1.0, shared / 0.25)) - 0.05 * mood_overlap
+    if not moods.get(a) or not moods.get(b):
+        return 2.6
+    return 1.5 + (1 - mood_overlap)
 
 
 def order_by_flow(
-    tracks: list[Any], moods: dict[str, list[str]], sonic: dict[tuple[str, str], float] | None = None
+    tracks: list[Any], moods: dict[str, list[str]], sonic: dict[tuple[str, str], float] | None = None,
+    hoods: dict[str, set[str]] | None = None,
 ) -> list[Any]:
     """Greedy path from the AI's opener: each next track is the closest remaining one."""
-    if len(tracks) < 3 or (not moods and not sonic):
+    if len(tracks) < 3 or (not moods and not sonic and not hoods):
         return list(tracks)
     sonic = sonic or {}
     ordered, remaining = [tracks[0]], list(tracks[1:])
     while remaining:
         last = ordered[-1].rating_key
-        nxt = min(range(len(remaining)), key=lambda i: (_distance(last, remaining[i].rating_key, moods, sonic), i))
+        nxt = min(range(len(remaining)),
+                  key=lambda i: (_distance(last, remaining[i].rating_key, moods, sonic, hoods), i))
         ordered.append(remaining.pop(nxt))
     return ordered
 
