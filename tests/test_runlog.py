@@ -54,6 +54,22 @@ def test_analyse_joins_feedback_to_run(tmp_path):
     out = subprocess.run([sys.executable, str(tool), str(d), "--json"], capture_output=True, text=True, check=True)
     rep = json.loads(out.stdout)
     assert rep["feedback_joined"] == 1
-    assert rep["skips"]["energy"]["very high"].startswith("1/1 skipped")
-    assert rep["skips"]["arc"]["wind_down"].startswith("1/3")
+    assert rep["skips"]["energy"]["very high"] == {"n": 1, "skipped": 1, "rate": 1.0, "enough": False}
+    assert rep["skips"]["arc"]["wind_down"]["n"] == 3 and rep["skips"]["arc"]["wind_down"]["skipped"] == 1
+    assert rep["findings"] == []          # far too little data to conclude anything
     assert rep["schedules"]["Regen"]["unmatched_pct"] == 25
+
+
+def test_findings_need_enough_data_and_a_real_difference():
+    from backend import run_insights
+
+    skips = {"position": {
+        "start": {"n": 60, "skipped": 6, "rate": 0.1, "enough": True},
+        "middle": {"n": 60, "skipped": 7, "rate": 0.12, "enough": True},
+        "end": {"n": 60, "skipped": 27, "rate": 0.45, "enough": True},
+    }, "tempo": {"<85": {"n": 5, "skipped": 5, "rate": 1.0, "enough": False},
+                 "85-110": {"n": 100, "skipped": 20, "rate": 0.2, "enough": True}}}
+    f = run_insights.findings(skips)
+    assert [(x["dimension"], x["group"]) for x in f][0] == ("position", "end")
+    assert all(x["group"] != "<85" for x in f)                 # 5 plays: not enough
+    assert "vaker" in run_insights.finding_text(f[0])

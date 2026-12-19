@@ -55,6 +55,10 @@ def _connect() -> None:
                 token = api.token
             _state.update(api=api, status="connected", since=time.time())
             logger.info("Roon: connected to the Core at %s:%s", host, port)
+            # Fork addition: watch what is played, for exact skips (backend/roon_plays.py)
+            from backend import roon_plays
+
+            api.register_state_callback(roon_plays.on_state(api), event_filter=["zones_changed", "zones_seek_changed"])
             # roonapi reconnects by itself; watch for it giving up
             while enabled() and api.ready:
                 time.sleep(30)

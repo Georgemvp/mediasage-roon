@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sqlite3
 import threading
 import time
 from collections import Counter
@@ -100,6 +101,8 @@ def _ensure(conn) -> None:
 def _conn():
     conn = library_cache.ensure_db_initialized()
     _ensure(conn)
+    if "mbid" not in {row[1] for row in conn.execute("PRAGMA table_info(listens)")}:
+        conn.execute("ALTER TABLE listens ADD COLUMN mbid TEXT")
     return conn
 
 
@@ -122,18 +125,38 @@ def _fetch(max_ts: int | None, client: httpx.Client) -> list[dict[str, Any]]:
     return r.json().get("payload", {}).get("listens", [])
 
 
-def _library_index(conn) -> dict[tuple[str, str], str]:
-    index: dict[tuple[str, str], str] = {}
+def _library_index(conn) -> dict[Any, Any]:
+    """Lookups for matching a listen to a library track: by artist + title, by title alone (with the artists
+    that have it), and by MusicBrainz recording id (from the analyzer, see audio.py)."""
+    index: dict[Any, Any] = {}
+    by_title: dict[str, list[tuple[str, str]]] = {}
     for rk, artist, title in conn.execute("SELECT rating_key, artist, title FROM tracks"):
         t = audio.norm_title(title)
         index.setdefault((audio.norm_artist(artist), t), rk)
         index.setdefault((audio.primary_artist(artist), t), rk)
+        by_title.setdefault(t, []).append((audio.norm_artist(artist), rk))
+    index["_title"] = by_title
+    try:
+        index["_mbid"] = {m: rk for rk, m in conn.execute(
+            "SELECT rating_key, mbid FROM audio_features WHERE mbid IS NOT NULL")}
+    except sqlite3.Error:
+        index["_mbid"] = {}
     return index
 
 
-def match_key(index: dict[tuple[str, str], str], artist: str, title: str) -> str | None:
+def match_key(index: dict[Any, Any], artist: str, title: str, mbid: str | None = None) -> str | None:
+    if mbid and mbid in index.get("_mbid", {}):
+        return index["_mbid"][mbid]
     t = audio.norm_title(title)
-    return index.get((audio.norm_artist(artist), t)) or index.get((audio.primary_artist(artist), t))
+    found = index.get((audio.norm_artist(artist), t)) or index.get((audio.primary_artist(artist), t))
+    if found or not t:
+        return found
+    # Same title, artist written differently ("The Weeknd" / "Weeknd", "Beyoncé" / "Beyonce & Jay-Z"):
+    # accept when one artist name contains the other and only one library track fits
+    a = audio.norm_artist(artist)
+    fits = [rk for lib_artist, rk in index.get("_title", {}).get(t, [])
+            if a and lib_artist and (a in lib_artist or lib_artist in a)]
+    return fits[0] if len(fits) == 1 else None
 
 
 def sync(force: bool = False) -> dict[str, Any]:
@@ -167,8 +190,9 @@ def sync(force: bool = False) -> dict[str, Any]:
                     if ts <= floor:
                         continue
                     info = meta.get("additional_info") or {}
+                    mbid = (meta.get("mbid_mapping") or {}).get("recording_mbid") or info.get("recording_mbid")
                     got.append((ts, meta.get("artist_name") or "", meta.get("track_name") or "",
-                                info.get("duration_ms") or ((info.get("duration") or 0) * 1000) or None))
+                                info.get("duration_ms") or ((info.get("duration") or 0) * 1000) or None, mbid))
                 max_ts = page[-1].get("listened_at")
                 if not max_ts or max_ts <= floor:
                     break
@@ -176,8 +200,9 @@ def sync(force: bool = False) -> dict[str, Any]:
         try:
             index = _library_index(conn)
             conn.executemany(
-                "INSERT OR IGNORE INTO listens VALUES (?, ?, ?, ?, ?)",
-                [(ts, a, t, d, match_key(index, a, t)) for ts, a, t, d in got],
+                "INSERT OR IGNORE INTO listens (listened_at, artist, title, duration_ms, rating_key, mbid) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                [(ts, a, t, d, match_key(index, a, t, m), m) for ts, a, t, d, m in got],
             )
             total = conn.execute("SELECT COUNT(*) FROM listens").fetchone()[0]
             top = conn.execute("SELECT MAX(listened_at) FROM listens").fetchone()[0] or newest
@@ -211,8 +236,9 @@ def rematch() -> int:
     conn = _conn()
     try:
         index = _library_index(conn)
-        rows = conn.execute("SELECT listened_at, artist, title FROM listens WHERE rating_key IS NULL").fetchall()
-        updates = [(k, ts, a, t) for ts, a, t in rows if (k := match_key(index, a, t))]
+        rows = conn.execute(
+            "SELECT listened_at, artist, title, mbid FROM listens WHERE rating_key IS NULL").fetchall()
+        updates = [(k, ts, a, t) for ts, a, t, m in rows if (k := match_key(index, a, t, m))]
         conn.executemany("UPDATE listens SET rating_key = ? WHERE listened_at = ? AND artist = ? AND title = ?",
                          updates)
         conn.commit()
@@ -234,12 +260,12 @@ def after_library_sync() -> None:
 # =============================================================================
 
 
-def _listens(since: int = 0, until: int | None = None) -> list[tuple[int, str | None, int | None, str]]:
-    """(listened_at, rating_key, duration_ms, artist) in time order."""
+def _listens(since: int = 0, until: int | None = None) -> list[tuple[int, str | None, int | None, str, str]]:
+    """(listened_at, rating_key, duration_ms, artist, title) in time order."""
     conn = _conn()
     try:
         return [tuple(r) for r in conn.execute(
-            "SELECT listened_at, rating_key, duration_ms, artist FROM listens "
+            "SELECT listened_at, rating_key, duration_ms, artist, title FROM listens "
             "WHERE listened_at > ? AND listened_at <= ? ORDER BY listened_at",
             (since, until or 2**40),
         )]
@@ -264,37 +290,85 @@ def playlist_report(keys: list[str], since: datetime | str | None, until: dateti
         since = datetime.fromisoformat(since)
     start = int(since.timestamp()) if since else int(time.time()) - 7 * 86400
     end = int(until.timestamp()) if until else None
-    listens = _listens(start, end)
     position = {k: i for i, k in enumerate(keys)}
-    cut = cut_short(listens)
-    heard_at: dict[str, int] = {}
-    cut_keys: set[str] = set()
-    for i, (ts, rk, _, _) in enumerate(listens):
+    # Roon saw it (backend/roon_plays.py): exact, so it wins for every track it saw
+    from backend import roon_plays
+
+    roon_heard: dict[str, int] = {}
+    roon_skipped: set[str] = set()
+    for ts, rk, outcome, _, _ in roon_plays.plays(start, end):
         if rk in position:
+            if outcome in ("heard", "completed"):
+                roon_heard.setdefault(rk, ts)
+                roon_skipped.discard(rk)
+            elif outcome == "skipped" and rk not in roon_heard:
+                roon_skipped.add(rk)
+    listens = _listens(start, end)
+    cut = cut_short(listens)
+    heard_at: dict[str, int] = dict(roon_heard)
+    cut_keys: set[str] = set()
+    titles = _titles(keys)
+    unmatched: list[tuple[int, str]] = []
+    for i, (ts, rk, _, _, title) in enumerate(listens):
+        if rk is None:
+            # A listen not matched to the library may still be one of these tracks (another version or spelling)
+            t = audio.norm_title(title)
+            rk = next((k for k in keys if titles.get(k) == t), None)
+            if rk is None:
+                unmatched.append((ts, t))
+                continue
+        if rk in position and rk not in roon_skipped:
             heard_at.setdefault(rk, ts)
-            if i in cut:
+            if i in cut and rk not in roon_heard:
                 cut_keys.add(rk)
     heard = [k for k in keys if k in heard_at]
-    # Played in order? Then tracks between the first and the last heard one that were not heard were skipped.
+    # Played in order? Then tracks between the first and the last heard one that were not heard were skipped,
+    # unless a listen that could not be matched falls in that gap: then we do not know, and it is not counted.
     in_order = False
     passed_over: list[str] = []
+    uncertain = 0
     if len(heard) >= 3:
         by_time = sorted(heard, key=lambda k: heard_at[k])
         rising = sum(1 for a, b in zip(by_time, by_time[1:]) if position[b] > position[a])
         in_order = rising >= 0.7 * (len(by_time) - 1)
         if in_order:
             lo, hi = min(position[k] for k in heard), max(position[k] for k in heard)
-            passed_over = [k for k in keys[lo:hi + 1] if k not in heard_at]
-    skipped = list(dict.fromkeys(passed_over + [k for k in heard if k in cut_keys]))
+            for k in keys[lo:hi + 1]:
+                if k in heard_at or k in roon_skipped:
+                    continue
+                before = max((heard_at[h] for h in heard if position[h] < position[k]), default=None)
+                after = min((heard_at[h] for h in heard if position[h] > position[k]), default=None)
+                if before and after and any(before < ts < after for ts, _ in unmatched):
+                    uncertain += 1
+                else:
+                    passed_over.append(k)
+    skipped = list(dict.fromkeys(sorted(roon_skipped, key=position.get) + passed_over
+                                 + [k for k in heard if k in cut_keys]))
     return {
         "total": len(keys),
         "heard": len(heard),
         "skipped": len(skipped),
+        "uncertain": uncertain,
         "in_order": in_order,
+        "source": "roon" if roon_heard or roon_skipped else "listenbrainz",
         "heard_keys": heard,
         "skipped_keys": skipped,
         "last_heard": datetime.fromtimestamp(max(heard_at.values()), timezone.utc).isoformat() if heard_at else None,
     }
+
+
+def _titles(keys: list[str]) -> dict[str, str]:
+    conn = _conn()
+    try:
+        out = {}
+        for i in range(0, len(keys), 900):
+            chunk = keys[i:i + 900]
+            for rk, title in conn.execute(
+                    f"SELECT rating_key, title FROM tracks WHERE rating_key IN ({','.join('?' * len(chunk))})", chunk):
+                out[rk] = audio.norm_title(title)
+        return out
+    finally:
+        conn.close()
 
 
 def record_report(schedule_id: str, since: str | None, report: dict[str, Any]) -> None:
@@ -381,7 +455,7 @@ def moment_artists(weekday: int | None, daypart: str | None, days: int = 120, li
 
     tz = _tz()
     counts: Counter = Counter()
-    for ts, _, _, artist in _listens(int(time.time()) - days * 86400):
+    for ts, _, _, artist, _ in _listens(int(time.time()) - days * 86400):
         if dayparts.at(datetime.fromtimestamp(ts, tz)) == (weekday, daypart):
             counts[artist] += 1
     return [a for a, n in counts.most_common(limit) if n >= 3]
@@ -409,7 +483,17 @@ def status() -> dict[str, Any]:
         "synced_at": row["synced_at"] if row else None,
         "newest": datetime.fromtimestamp(row["newest"], timezone.utc).isoformat() if row and row["newest"] else None,
         "error": row["error"] if row else None,
+        "roon_plays": _roon_status(),
     }
+
+
+def _roon_status() -> dict[str, Any] | None:
+    try:
+        from backend import roon_plays
+
+        return roon_plays.status()
+    except Exception:
+        return None
 
 
 
@@ -428,13 +512,13 @@ def week_summary(schedules: list[dict[str, Any]], runs_by_schedule: dict[str, li
     for s in schedules:
         keys = set(keys_by_schedule.get(s["id"], []))
         all_keys |= keys
-        heard = {rk for _, rk, _, _ in listens if rk in keys}
+        heard = {rk for _, rk, *_ in listens if rk in keys}
         skipped = 0
         for run in runs_by_schedule.get(s["id"], []):
             if run.get("report") and run["run_at"] >= datetime.fromtimestamp(since, timezone.utc).isoformat():
                 skipped += run["report"].get("skipped") or 0
         per.append({"id": s["id"], "name": s["playlist_title"], "heard": len(heard), "skipped": skipped})
-    for ts, rk, _, _ in listens:
+    for ts, rk, *_ in listens:
         if rk in all_keys:
             weekday, part = dayparts.at(datetime.fromtimestamp(ts, tz))
             moments[dayparts.label_nl(weekday, part)] += 1
@@ -442,7 +526,7 @@ def week_summary(schedules: list[dict[str, Any]], runs_by_schedule: dict[str, li
     return {
         "days": days,
         "listens": len(listens),
-        "from_mixes": sum(1 for _, rk, _, _ in listens if rk in all_keys),
+        "from_mixes": sum(1 for _, rk, *_ in listens if rk in all_keys),
         "playlists": sorted(per, key=lambda p: -p["heard"]),
         "best_moment": best,
     }

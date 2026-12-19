@@ -4,7 +4,8 @@
     python3 tools/export_analyzer_features.py SOURCE.db ~/mediasage-docker/data/analyzer-features.db
 
 SOURCE is the analyzer's `analyzer.db` (or a recovered copy). The output keeps only what MediaSage
-uses: identity (artist/title/album/duration), BPM + confidence, Camelot key, energy, valence,
+uses: identity (artist/title/album/duration), BPM + confidence, Camelot key, arousal, RMS, Deezer's BPM,
+the MusicBrainz recording id, valence,
 danceability, acousticness, instrumentalness, loudness, popularity, descriptive CLAP tags, the
 analyzer's mood scores, and the CLAP audio embedding (512 float32). Standard library only.
 MediaSage (backend/audio.py) matches these rows to Plex tracks by artist + title.
@@ -46,25 +47,28 @@ def main(src: str, dst: str) -> None:
         artist TEXT, title TEXT, album TEXT, duration REAL,
         bpm REAL, bpm_conf REAL, camelot TEXT,
         energy REAL, valence REAL, dance REAL, acoustic REAL, instrumental REAL,
-        loudness REAL, popularity INTEGER, tags TEXT, moods TEXT, embedding BLOB)""")
+        loudness REAL, popularity INTEGER, tags TEXT, moods TEXT, embedding BLOB,
+        arousal REAL, rms REAL, deezer_bpm REAL, mbid TEXT)""")
     rows = 0
-    for r in s.execute("""SELECT artist, title, album, duration, bpm, bpm_confidence, camelot, energy,
-                                 attributes, loudness, popularity, tags, moods, embedding, embedding_model
-                          FROM track_features WHERE artist IS NOT NULL AND title IS NOT NULL"""):
-        (artist, title, album, duration, bpm, conf, camelot, energy, attrs, loud, pop, tags, moods, emb, model) = r
+    have = {row[1] for row in s.execute("PRAGMA table_info(track_features)")}
+    extra = ", ".join(c if c in have else f"NULL AS {c}" for c in ("deezer_bpm", "recording_mbid"))
+    for r in s.execute(f"""SELECT artist, title, album, duration, bpm, bpm_confidence, camelot, energy,
+                                  attributes, loudness, popularity, tags, moods, embedding, embedding_model, {extra}
+                           FROM track_features WHERE artist IS NOT NULL AND title IS NOT NULL"""):
+        (artist, title, album, duration, bpm, conf, camelot, rms, attrs, loud, pop, tags, moods, emb, model,
+         deezer_bpm, mbid) = r
         a = json.loads(attrs) if attrs else {}
         arousal = a.get("arousal")
-        # The stored energy is mostly an RMS estimate; the CLAP arousal score follows perceived energy better
-        if arousal is not None and energy is not None:
-            energy = 0.65 * arousal + 0.35 * energy
-        elif arousal is not None:
-            energy = arousal
+        # The analyzer's "energy" is the signal's RMS: it follows the mastering loudness (r = 0.98 with LUFS), not
+        # how energetic the music is. MediaSage computes energy itself (backend/audio.py); arousal is the fallback.
+        energy = arousal
         kept = sorted({tag_name(t) for t in (json.loads(tags) if tags else []) if t in DESCRIPTIVE})
-        d.execute("INSERT INTO features VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+        d.execute(f"INSERT INTO features VALUES ({','.join('?' * 21)})", (
             artist, title, album, duration, bpm, conf, camelot, energy,
             a.get("valence"), a.get("danceability"), a.get("acousticness"), a.get("instrumentalness"),
             loud, pop, json.dumps(kept) if kept else None, moods,
             emb if model == EMBEDDING_MODEL and emb and len(emb) == 2048 else None,
+            arousal, rms, deezer_bpm if deezer_bpm and deezer_bpm > 0 else None, mbid or None,
         ))
         rows += 1
     d.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")

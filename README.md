@@ -61,6 +61,17 @@
 > MediaSage registers as an extension (enable once in Roon: Settings -> Extensions; `ROON_CORE_HOST`,
 > `ROON_CORE_PORT`, `ROON_CONTROL=off`) and `POST /api/roon/play` starts a playlist on a zone.
 >
+> **Accurate analysis** (measured on this library): the analyzer's "energy" was the RMS level (r = 0.98 with
+> loudness) and its keys often swapped major and minor. Now `tools/verify_analysis.py` measures every Plex track
+> again with Essentia (tempo + confidence, key + strength, loudness-independent energy cues; on the host, resumable,
+> folder by folder, nightly for new files via MacStatus), and `backend/audio.py` reconciles: a tempo counts when two
+> of analyzer/Essentia/Deezer agree or one is sure; a key only when Essentia is sure; energy is a model on the CLAP
+> vectors trained on Plex moods (cross-validated AUC 0.92), with Essentia cues or arousal for tracks without a
+> vector. Quality figures are in `/api/health` (`audio.quality`). Roon plays are watched live
+> (`backend/roon_plays.py`) for exact skips; ListenBrainz listens also match by MusicBrainz id, and an unmatched
+> listen in a gap makes a skip "uncertain" instead of counting it. `GET /api/insights` (and
+> `tools/analyse_runs.py`) report skip rates with their n and only differences that hold up (|z| >= 2).
+>
 > **Run logs** (`backend/runlog.py`, in `data/logs/` or `LOG_DIR`): every generation writes one JSON line to
 > `runs.jsonl` with its request, moment, weather, energy arc, each stage with timings (pool and moods, listening
 > feedback, LLM tokens, matched and unmatched picks, transition quality) and the tracks with reason, tempo, key

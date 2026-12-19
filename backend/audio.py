@@ -13,11 +13,23 @@ file to the library cache by artist + title and uses it to:
   keys (Camelot wheel);
 - shape a playlist's energy over time (an "arc": build up, wind down, peak, stay high).
 
+Accuracy (measured on this library, see tools/verify_analysis.py and README):
+- tempo: the analyzer agreed with Deezer on 68% of tracks, with half/double-time errors on ~12%. Tempo is now
+  reconciled from up to three sources (analyzer, Essentia, Deezer): two that agree win; one alone only counts
+  when it is confident (reconcile_bpm).
+- key: the analyzer's plain Krumhansl chroma often confuses major and minor and has no confidence; Essentia's
+  KeyExtractor (with key strength) leads, and a key only counts for transitions when it is sure (reconcile_key).
+- energy: the analyzer's "energy" is the RMS level, i.e. the mastering loudness (r = 0.98 with LUFS), and its
+  CLAP "arousal" ranked classical above dance. Energy is now a model trained here on the CLAP vectors with Plex
+  moods as labels (Energetic, Aggressive... vs Calm, Soothing...), checked by cross-validation; tracks without a
+  vector get it from Essentia's loudness-independent cues (compute_energy). Values are percentiles (0..1).
+
 Optional: without the file (AUDIO_FEATURES_DB, default data/analyzer-features.db) nothing changes.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -34,7 +46,8 @@ from backend import library_cache
 logger = logging.getLogger(__name__)
 
 SQL_CHUNK = 900
-BPM_CONFIDENT = 0.3
+BPM_CONFIDENT = 0.5          # reconciled confidence: 0.85+ two sources agree, 0.6 one sure source, 0.25 a guess
+KEY_CONFIDENT = 0.5
 MOOD_TAG_MIN = 0.6           # analyzer mood score (0-1) from which it counts as a tag
 CENTROID_TOP = 2500          # tracks that get a similarity bonus
 CENTROID_BONUS = 2.0         # bonus for the most similar track (a mood match scores 1 per mood)
@@ -49,20 +62,36 @@ def source_path() -> Path:
     return Path(os.environ.get("AUDIO_FEATURES_DB") or (library_cache.DATA_DIR / "analyzer-features.db"))
 
 
+def check_path() -> Path:
+    """Essentia's second opinion per Plex track (tools/verify_analysis.py publishes this snapshot)."""
+    return Path(os.environ.get("AUDIO_CHECK_DB") or (library_cache.DATA_DIR / "analysis-check.snapshot.db"))
+
+
 # =============================================================================
 # Schema
 # =============================================================================
 
 
+_FEATURE_COLUMNS = ("rating_key", "bpm", "bpm_conf", "camelot", "energy", "valence", "dance", "acoustic",
+                    "instrumental", "loudness", "popularity", "embedding", "key_conf", "bpm_source", "key_source",
+                    "energy_source", "mbid")
+
+
 def _ensure(conn) -> None:
+    have = [row[1] for row in conn.execute("PRAGMA table_info(audio_features)")]
+    if have and "key_conf" not in have:
+        conn.execute("DROP TABLE audio_features")  # a cache: the next import fills it again
+        conn.execute("DROP TABLE IF EXISTS audio_sync")
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS audio_features (
             rating_key TEXT PRIMARY KEY,
             bpm REAL, bpm_conf REAL, camelot TEXT,
             energy REAL, valence REAL, dance REAL, acoustic REAL, instrumental REAL,
             loudness REAL, popularity INTEGER,
-            embedding BLOB
+            embedding BLOB,
+            key_conf REAL, bpm_source TEXT, key_source TEXT, energy_source TEXT, mbid TEXT
         );
+        CREATE INDEX IF NOT EXISTS idx_audio_features_mbid ON audio_features(mbid);
         CREATE TABLE IF NOT EXISTS audio_tags (
             rating_key TEXT NOT NULL,
             tag TEXT NOT NULL,
@@ -74,6 +103,60 @@ def _ensure(conn) -> None:
             synced_at TEXT, source_mtime REAL, library_tracks INTEGER, matched INTEGER, embedded INTEGER
         );
     """)
+    if "quality" not in {row[1] for row in conn.execute("PRAGMA table_info(audio_sync)")}:
+        conn.execute("ALTER TABLE audio_sync ADD COLUMN quality TEXT")
+        conn.execute("ALTER TABLE audio_sync ADD COLUMN check_mtime REAL")
+    if "emb_hash" not in {row[1] for row in conn.execute("PRAGMA table_info(audio_features)")}:
+        conn.execute("ALTER TABLE audio_features ADD COLUMN emb_hash TEXT")
+
+
+_SCALAR_COLUMNS = tuple(c for c in _FEATURE_COLUMNS if c not in ("rating_key", "embedding"))
+
+
+def _emb_hash(emb: bytes | None) -> str | None:
+    return hashlib.blake2b(emb, digest_size=12).hexdigest() if emb else None
+
+
+def _same(a: Any, b: Any) -> bool:
+    if isinstance(a, float) and isinstance(b, float):
+        return abs(a - b) < 1e-6
+    return a == b
+
+
+def _write_features(conn, rows: dict[str, dict[str, Any]], tags: list[tuple[str, str]]) -> dict[str, int]:
+    """Store only what changed. A full rewrite moves ~120 MB of sound vectors through the shared folder on every
+    import; with Essentia publishing a new measurement every few hours that stalled the whole container."""
+    cols = ",".join(_SCALAR_COLUMNS)
+    old = {r[0]: tuple(r)[1:] for r in conn.execute(f"SELECT rating_key, {cols}, emb_hash FROM audio_features")}
+    inserts, scalar_updates, emb_updates, hash_backfill = [], [], [], []
+    for rk, r in rows.items():
+        h = _emb_hash(r["embedding"])
+        scalars = tuple(r[c] for c in _SCALAR_COLUMNS)
+        prev = old.get(rk)
+        if prev is None:
+            inserts.append(tuple(r[c] for c in _FEATURE_COLUMNS) + (h,))
+        elif prev[-1] is None and h is not None:
+            # rows from before emb_hash existed: the vector came from the same analyzer file, so only note its hash
+            hash_backfill.append(scalars + (h, rk))
+        elif prev[-1] != h:
+            emb_updates.append(scalars + (r["embedding"], h, rk))
+        elif not all(_same(a, b) for a, b in zip(prev[:-1], scalars)):
+            scalar_updates.append(scalars + (rk,))
+    gone = [(rk,) for rk in old if rk not in rows]
+    sets = ",".join(f"{c}=?" for c in _SCALAR_COLUMNS)
+    marks = ",".join("?" * (len(_FEATURE_COLUMNS) + 1))
+    conn.executemany(f"INSERT OR REPLACE INTO audio_features ({','.join(_FEATURE_COLUMNS)}, emb_hash) "
+                     f"VALUES ({marks})", inserts)
+    conn.executemany(f"UPDATE audio_features SET {sets}, embedding=?, emb_hash=? WHERE rating_key=?", emb_updates)
+    conn.executemany(f"UPDATE audio_features SET {sets} WHERE rating_key=?", scalar_updates)
+    conn.executemany(f"UPDATE audio_features SET {sets}, emb_hash=? WHERE rating_key=?", hash_backfill)
+    conn.executemany("DELETE FROM audio_features WHERE rating_key=?", gone)
+    old_tags = {(r[0], r[1]) for r in conn.execute("SELECT rating_key, tag FROM audio_tags")}
+    new_tags = set(tags)
+    conn.executemany("DELETE FROM audio_tags WHERE rating_key=? AND tag=?", old_tags - new_tags)
+    conn.executemany("INSERT OR IGNORE INTO audio_tags VALUES (?, ?)", new_tags - old_tags)
+    return {"inserted": len(inserts), "updated": len(scalar_updates) + len(hash_backfill), "vectors_rewritten": len(emb_updates),
+            "removed": len(gone), "tags_changed": len(old_tags ^ new_tags)}
 
 
 def _conn():
@@ -120,8 +203,254 @@ def _best(cands: list[tuple], album: str, duration_s: float | None) -> tuple:
     return min(cands, key=cost)
 
 
+# =============================================================================
+# Reconciling tempo and key from several measurements
+# =============================================================================
+
+ESS_RHYTHM_GOOD = 1.5        # Essentia RhythmExtractor2013 confidence: <1 very low, 1.5-3.5 good, >3.5 excellent
+ESS_RHYTHM_EXCELLENT = 3.5
+ANALYZER_BPM_SURE = 0.5
+
+
+def _ratio(a: float, b: float) -> float:
+    return a / b if b else 0.0
+
+
+def _same_tempo(a: float | None, b: float | None, tol: float = 0.04) -> bool:
+    return bool(a and b and abs(_ratio(a, b) - 1) <= tol)
+
+
+def _octave_apart(a: float | None, b: float | None) -> bool:
+    return bool(a and b and any(abs(_ratio(a * f, b) - 1) <= 0.04 for f in (2.0, 0.5, 1.5, 2 / 3)))
+
+
+def reconcile_bpm(analyzer: float | None, analyzer_conf: float | None, deezer: float | None,
+                  essentia: float | None, essentia_conf: float | None) -> tuple[float | None, float, str]:
+    """One tempo from up to three measurements: (bpm, confidence 0-1, source).
+
+    Two that agree win (0.85; all three 0.95). Otherwise one confident measurement (0.6), where an octave
+    disagreement is settled by the most plausible felt tempo (70-160 bpm). Otherwise a guess (0.25)."""
+    srcs = {k: v for k, v in (("analyzer", analyzer), ("essentia", essentia), ("deezer", deezer)) if v and v > 0}
+    if not srcs:
+        return None, 0.0, ""
+    names = list(srcs)
+    agree = [(a, b) for i, a in enumerate(names) for b in names[i + 1:] if _same_tempo(srcs[a], srcs[b])]
+    if agree:
+        group = sorted({n for pair in agree for n in pair})
+        value = sum(srcs[n] for n in group) / len(group)
+        return round(value, 1), 0.95 if len(group) == 3 else 0.85, "+".join(group)
+    sure = []
+    if essentia and (essentia_conf or 0) >= ESS_RHYTHM_GOOD:
+        sure.append(("essentia", essentia, 2 if (essentia_conf or 0) >= ESS_RHYTHM_EXCELLENT else 1))
+    if analyzer and (analyzer_conf or 0) >= ANALYZER_BPM_SURE:
+        sure.append(("analyzer", analyzer, 1))
+    if sure:
+        if len(sure) == 2 and _octave_apart(sure[0][1], sure[1][1]):
+            plausible = [x for x in sure if 70 <= x[1] <= 160]
+            if len(plausible) == 1:
+                return round(plausible[0][1], 1), 0.6, plausible[0][0]
+        name, value, _ = max(sure, key=lambda x: x[2])
+        return round(value, 1), 0.6, name
+    name = "essentia" if essentia else "analyzer" if analyzer else "deezer"
+    return round(srcs[name], 1), 0.25, name
+
+
+def reconcile_key(analyzer: str | None, essentia: str | None,
+                  strength: float | None) -> tuple[str | None, float, str]:
+    """One key (Camelot) with a confidence: (camelot, confidence 0-1, source).
+
+    Essentia's key strength leads; agreement with the analyzer raises it. The analyzer alone is a guess (0.3):
+    on this library it often swaps major and minor."""
+    if essentia:
+        s = strength or 0
+        conf = 0.8 if s >= 0.8 else 0.6 if s >= 0.65 else 0.35
+        if analyzer == essentia:
+            return essentia, max(conf, 0.85) if s >= 0.5 else 0.6, "essentia+analyzer"
+        return essentia, conf, "essentia"
+    if analyzer:
+        return analyzer, 0.3, "analyzer"
+    return None, 0.0, ""
+
+
+# =============================================================================
+# Energy: a model, not the loudness
+# =============================================================================
+
+ENERGY_HIGH = {
+    "Energetic", "Aggressive", "Intense", "Fiery", "Rowdy", "Raucous", "Boisterous", "Rollicking", "Exuberant",
+    "Exciting", "Explosive", "Pulsing", "Urgent", "Visceral", "Volatile", "Rambunctious", "Driving", "Manic",
+    "Thrilling", "Euphoric", "Brash", "Hostile", "Fierce", "Angry", "Belligerent", "Kinetic", "Hyper",
+    "Bombastic", "Lively",
+}
+ENERGY_LOW = {
+    "Calm/Peaceful", "Soothing", "Gentle", "Soft/Quiet", "Relaxed", "Laid-Back/Mellow", "Delicate", "Meditative",
+    "Ethereal", "Dreamy", "Restrained", "Reserved", "Sparse", "Lazy", "Languid", "Tender", "Intimate", "Weary",
+    "Somber",
+}
+CUE_NAMES = ("dance", "onset_rate", "dyn_complexity", "centroid", "flux")
+
+
+def _logistic(X, y, lam: float = 10.0, iterations: int = 12):
+    """L2-regularised logistic regression by Newton steps; X already standardised, bias added here."""
+    import numpy as np
+
+    Z = np.hstack([X, np.ones((len(X), 1))])
+    w = np.zeros(Z.shape[1])
+    reg = lam * np.r_[np.ones(Z.shape[1] - 1), 0.0]
+    for _ in range(iterations):
+        p = 1 / (1 + np.exp(-np.clip(Z @ w, -30, 30)))
+        g = Z.T @ (p - y) + reg * w
+        H = (Z * (p * (1 - p))[:, None]).T @ Z + np.diag(reg)
+        w -= np.linalg.solve(H, g)
+    return w
+
+
+def _score(X, w):
+    import numpy as np
+
+    return np.hstack([X, np.ones((len(X), 1))]) @ w
+
+
+def _auc(scores, labels) -> float:
+    import numpy as np
+
+    order = np.argsort(scores)
+    ranks = np.empty(len(scores))
+    ranks[order] = np.arange(1, len(scores) + 1)
+    n1 = float(labels.sum())
+    n0 = len(labels) - n1
+    return float((ranks[labels == 1].sum() - n1 * (n1 + 1) / 2) / (n1 * n0)) if n1 and n0 else float("nan")
+
+
+def _cue_matrix(cues: list[tuple]):
+    import numpy as np
+
+    M = np.array(cues, dtype=float)
+    M[:, 3] = np.log(np.maximum(M[:, 3], 1.0))  # spectral centroid: perceived brightness is logarithmic
+    return M
+
+
+def compute_energy(embeddings: dict[str, bytes], cues: dict[str, tuple], arousal: dict[str, float],
+                   labels: dict[str, int], folds: int = 5) -> tuple[dict[str, float], dict[str, str], dict]:
+    """Energy per track (percentile 0..1), its source, and how well it was checked.
+
+    1. CLAP vector -> energy: logistic regression on tracks Plex tags as energetic vs calm, cross-validated.
+    2. Tracks without a vector: Essentia's loudness-independent cues, fitted to the CLAP score where both exist.
+    3. Neither: the analyzer's arousal, fitted the same way. All scores share one scale, then become percentiles.
+    """
+    import numpy as np
+
+    quality: dict[str, Any] = {}
+    logit: dict[str, float] = {}
+    source: dict[str, str] = {}
+    keys = [k for k, e in embeddings.items() if e]
+    if keys:
+        X = np.frombuffer(b"".join(embeddings[k] for k in keys), dtype="<f4").reshape(len(keys), -1).astype(float)
+        X /= np.maximum(np.linalg.norm(X, axis=1, keepdims=True), 1e-9)
+        mu, sd = X.mean(axis=0), X.std(axis=0) + 1e-6
+        X = (X - mu) / sd
+        index = {k: i for i, k in enumerate(keys)}
+        lab = [k for k in keys if k in labels]
+        if len(lab) >= 200 and 0 < sum(labels[k] for k in lab) < len(lab):
+            A, y = X[[index[k] for k in lab]], np.array([labels[k] for k in lab], dtype=float)
+            fold = np.random.default_rng(7).integers(0, folds, len(lab))
+            aucs, accs = [], []
+            for f in range(folds):
+                w = _logistic(A[fold != f], y[fold != f])
+                sc = _score(A[fold == f], w)
+                aucs.append(_auc(sc, y[fold == f]))
+                accs.append(float(((sc > 0) == (y[fold == f] == 1)).mean()))
+            quality.update(energy_model="clap+plex-moods", labelled=len(lab), energetic=int(y.sum()),
+                           cv_auc=round(float(np.mean(aucs)), 3), cv_accuracy=round(float(np.mean(accs)), 3))
+            w = _logistic(A, y)
+            for k, v in zip(keys, _score(X, w)):
+                logit[k] = float(v)
+                source[k] = "clap"
+
+    def fit_to_logit(names: list[str], M) -> tuple[Any, float] | None:
+        """Least squares from other measurements onto the CLAP score (where both exist): (coef, R² held out)."""
+        both = [i for i, k in enumerate(names) if k in logit and source.get(k) == "clap"]
+        if len(both) < 300:
+            return None
+        Mb = np.hstack([M[both], np.ones((len(both), 1))])
+        t = np.array([logit[names[i]] for i in both])
+        test = np.random.default_rng(3).random(len(both)) < 0.2
+        coef = np.linalg.lstsq(Mb[~test], t[~test], rcond=None)[0]
+        resid = t[test] - Mb[test] @ coef
+        r2 = 1 - float(resid.var()) / max(float(t[test].var()), 1e-9)
+        return np.linalg.lstsq(Mb, t, rcond=None)[0], round(r2, 3)
+
+    cue_keys = [k for k, c in cues.items() if c and all(v is not None for v in c)]
+    if cue_keys and logit:
+        M = _cue_matrix([cues[k] for k in cue_keys])
+        M = (M - M.mean(axis=0)) / (M.std(axis=0) + 1e-9)
+        fitted = fit_to_logit(cue_keys, M)
+        if fitted:
+            coef, r2 = fitted
+            quality["cue_r2"] = r2
+            pred = np.hstack([M, np.ones((len(M), 1))]) @ coef
+            cue_lab = [(float(p), labels[k]) for k, p in zip(cue_keys, pred) if k in labels]
+            if cue_lab:
+                quality["cue_auc"] = round(_auc(np.array([p for p, _ in cue_lab]),
+                                                np.array([lbl for _, lbl in cue_lab], dtype=float)), 3)
+            for k, p in zip(cue_keys, pred):
+                if k not in logit:
+                    logit[k] = float(p)
+                    source[k] = "essentia"
+    ar_keys = [k for k, v in arousal.items() if v is not None]
+    if ar_keys and logit:
+        fitted = fit_to_logit(ar_keys, np.array([[arousal[k]] for k in ar_keys]))
+        if fitted:
+            coef, r2 = fitted
+            quality["arousal_r2"] = r2
+            for k in ar_keys:
+                if k not in logit:
+                    logit[k] = float(coef[0] * arousal[k] + coef[1])
+                    source[k] = "arousal"
+    if not logit:  # no model possible (tiny library, no moods): arousal as is
+        for k in ar_keys:
+            logit[k] = arousal[k]
+            source[k] = "arousal"
+    order = sorted(logit, key=logit.get)
+    n = max(len(order) - 1, 1)
+    energy = {k: round(i / n, 4) for i, k in enumerate(order)}
+    quality["sources"] = {s: sum(1 for v in source.values() if v == s) for s in ("clap", "essentia", "arousal")}
+    return energy, source, quality
+
+
+def _energy_labels(conn) -> dict[str, int]:
+    """Plex moods (not the analyzer's own tags: that would be circular) as energetic (1) or calm (0)."""
+    moods: dict[str, set[str]] = {}
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'track_moods'").fetchone():
+        return {}
+    for rk, mood in conn.execute("SELECT rating_key, mood FROM track_moods"):
+        moods.setdefault(rk, set()).add(mood)
+    out = {}
+    for rk, ms in moods.items():
+        high, low = bool(ms & ENERGY_HIGH), bool(ms & ENERGY_LOW)
+        if high != low:
+            out[rk] = 1 if high else 0
+    return out
+
+
+def _load_checks() -> tuple[dict[str, dict], float | None]:
+    path = check_path()
+    if not path.exists():
+        return {}, None
+    try:
+        c = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        c.row_factory = sqlite3.Row
+        rows = {r["rating_key"]: dict(r) for r in c.execute("SELECT * FROM checks WHERE error IS NULL")}
+        c.close()
+        return rows, path.stat().st_mtime
+    except sqlite3.Error as e:
+        logger.warning("Essentia check file unreadable: %s", e)
+        return {}, None
+
+
 def import_features(force: bool = False) -> dict[str, Any]:
-    """Match the analyzer file to the cached library and store the features. Never raises."""
+    """Match the analyzer file to the cached library, reconcile it with Essentia's measurements, model the
+    energy, and store the result. Never raises."""
     src = source_path()
     if not src.exists():
         return {"success": False, "error": f"No analyzer file at {src}"}
@@ -129,64 +458,111 @@ def import_features(force: bool = False) -> dict[str, Any]:
         return {"success": False, "error": "Import already running"}
     try:
         mtime = src.stat().st_mtime
+        checks, check_mtime = _load_checks()
         conn = _conn()
         try:
             library = conn.execute("SELECT rating_key, artist, title, album, duration_ms FROM tracks").fetchall()
             state = conn.execute("SELECT * FROM audio_sync WHERE id = 1").fetchone()
+            labels = _energy_labels(conn)
         finally:
             conn.close()
-        if (not force and state and state["source_mtime"] == mtime
+        if (not force and state and state["source_mtime"] == mtime and state["check_mtime"] == check_mtime
                 and state["library_tracks"] == len(library)):
             return {"success": True, "skipped": True, "matched": state["matched"]}
 
         s = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
+        have = {row[1] for row in s.execute("PRAGMA table_info(features)")}
+        extra = ", ".join(c if c in have else f"NULL AS {c}" for c in ("arousal", "deezer_bpm", "mbid"))
         index: dict[tuple[str, str], list[tuple]] = {}
-        for row in s.execute("""SELECT album, duration, bpm, bpm_conf, camelot, energy, valence, dance, acoustic,
-                                       instrumental, loudness, popularity, tags, moods, embedding, artist, title
-                                FROM features"""):
+        for row in s.execute(f"""SELECT album, duration, bpm, bpm_conf, camelot, energy, valence, dance, acoustic,
+                                        instrumental, loudness, popularity, tags, moods, embedding, artist, title,
+                                        {extra}
+                                 FROM features"""):
             t = norm_title(row[16])
             for a in {norm_artist(row[15]), primary_artist(row[15])}:
                 if a and t:
                     index.setdefault((a, t), []).append(row)
         s.close()
 
-        features, tags = [], []
+        rows: dict[str, dict[str, Any]] = {}
+        tags: list[tuple[str, str]] = []
+        embeddings: dict[str, bytes] = {}
+        cues: dict[str, tuple] = {}
+        arousal: dict[str, float] = {}
         for rk, artist, title, album, duration_ms in library:
             t = norm_title(title)
             cands = index.get((norm_artist(artist), t)) or index.get((primary_artist(artist), t))
-            if not cands:
+            c = _best(cands, album, duration_ms / 1000 if duration_ms else None) if cands else None
+            k = checks.get(rk)
+            if c is None and k is None:
                 continue
-            c = _best(cands, album, duration_ms / 1000 if duration_ms else None)
-            features.append((rk, *c[2:12], c[14]))
-            for tag in json.loads(c[12]) if c[12] else []:
-                tags.append((rk, tag))
-            for mood, value in (json.loads(c[13]) if c[13] else {}).items():
-                if mood in ANALYZER_MOODS and value is not None and value >= MOOD_TAG_MIN:
-                    tags.append((rk, ANALYZER_MOODS[mood]))
+            a_bpm, a_conf, a_key = (c[2], c[3], c[4]) if c else (None, None, None)
+            bpm, bpm_conf, bpm_src = reconcile_bpm(a_bpm, a_conf, c[18] if c else None,
+                                                   k["bpm"] if k else None, k["bpm_conf"] if k else None)
+            key, key_conf, key_src = reconcile_key(a_key, k["camelot"] if k else None,
+                                                   k["key_strength"] if k else None)
+            rows[rk] = {
+                "rating_key": rk, "bpm": bpm, "bpm_conf": bpm_conf, "camelot": key, "energy": None,
+                "valence": c[6] if c else None, "dance": c[7] if c else None, "acoustic": c[8] if c else None,
+                "instrumental": c[9] if c else None, "loudness": c[10] if c else None,
+                "popularity": c[11] if c else None, "embedding": c[14] if c else None, "key_conf": key_conf,
+                "bpm_source": bpm_src, "key_source": key_src, "energy_source": None, "mbid": c[19] if c else None,
+            }
+            if c and c[14]:
+                embeddings[rk] = c[14]
+            if k:
+                cues[rk] = tuple(k.get(n) for n in CUE_NAMES)
+            if c and (c[17] if c[17] is not None else c[5]) is not None:
+                arousal[rk] = c[17] if c[17] is not None else c[5]
+            if c:
+                for tag in json.loads(c[12]) if c[12] else []:
+                    tags.append((rk, tag))
+                for mood, value in (json.loads(c[13]) if c[13] else {}).items():
+                    if mood in ANALYZER_MOODS and value is not None and value >= MOOD_TAG_MIN:
+                        tags.append((rk, ANALYZER_MOODS[mood]))
+
+        energy, energy_src, quality = compute_energy(embeddings, cues, arousal, labels)
+        for rk, r in rows.items():
+            e = energy.get(rk)
+            r["energy"], r["energy_source"] = (round(e, 3) if e is not None else None), energy_src.get(rk)
+        quality.update(
+            essentia_checked=len(checks), analyzer_matched=sum(1 for r in rows.values() if r["valence"] is not None),
+            bpm_sources=_count(r["bpm_source"] for r in rows.values()),
+            bpm_confident=sum(1 for r in rows.values() if r["bpm_conf"] >= BPM_CONFIDENT),
+            key_confident=sum(1 for r in rows.values() if r["key_conf"] >= KEY_CONFIDENT),
+        )
 
         conn = _conn()
         try:
-            conn.execute("DELETE FROM audio_features")
-            conn.execute("DELETE FROM audio_tags")
-            conn.executemany("INSERT OR REPLACE INTO audio_features VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", features)
-            conn.executemany("INSERT OR IGNORE INTO audio_tags VALUES (?, ?)", tags)
-            embedded = sum(1 for f in features if f[-1])
+            written = _write_features(conn, rows, tags)
+            embedded = len(embeddings)
             conn.execute(
-                "INSERT OR REPLACE INTO audio_sync VALUES (1, ?, ?, ?, ?, ?)",
-                (datetime.now(timezone.utc).isoformat(), mtime, len(library), len(features), embedded),
+                "INSERT OR REPLACE INTO audio_sync (id, synced_at, source_mtime, library_tracks, matched, embedded, "
+                "quality, check_mtime) VALUES (1, ?, ?, ?, ?, ?, ?, ?)",
+                (datetime.now(timezone.utc).isoformat(), mtime, len(library), len(rows), embedded,
+                 json.dumps(quality), check_mtime),
             )
             conn.commit()
         finally:
             conn.close()
-        _emb_cache.clear()
-        logger.info("Audio features: %d of %d library tracks matched (%d with a sound vector, %d tags)",
-                    len(features), len(library), embedded, len(tags))
-        return {"success": True, "matched": len(features), "embedded": embedded, "library": len(library)}
+        if written["inserted"] or written["vectors_rewritten"] or written["removed"]:
+            _emb_cache.clear()
+        logger.info("Audio features: %d of %d library tracks (%d with a sound vector, %d checked by Essentia); "
+                    "written %s; energy model %s", len(rows), len(library), embedded, len(checks), written, quality)
+        return {"success": True, "matched": len(rows), "embedded": embedded, "library": len(library),
+                "quality": quality}
     except Exception as e:
         logger.exception("Audio feature import failed")
         return {"success": False, "error": str(e)}
     finally:
         _lock.release()
+
+
+def _count(values: Iterable[str | None]) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for v in values:
+        out[v or "none"] = out.get(v or "none", 0) + 1
+    return out
 
 
 def import_if_due() -> None:
@@ -213,6 +589,7 @@ def status() -> dict[str, Any]:
         "library_tracks": row["library_tracks"] if row else 0,
         "synced_at": row["synced_at"] if row else None,
         "importing": _lock.locked(),
+        "quality": json.loads(row["quality"]) if row and row["quality"] else None,
     }
 
 
@@ -221,7 +598,7 @@ def status() -> dict[str, Any]:
 # =============================================================================
 
 _FIELDS = ("bpm", "bpm_conf", "camelot", "energy", "valence", "dance", "acoustic", "instrumental",
-           "loudness", "popularity")
+           "loudness", "popularity", "key_conf", "energy_source")
 
 
 def features_for(keys: Iterable[str]) -> dict[str, dict[str, Any]]:
@@ -335,6 +712,10 @@ def camelot_steps(a: str | None, b: str | None) -> int | None:
     return around + (0 if la == lb else 1)
 
 
+def key_sure(f: dict | None) -> bool:
+    return bool(f and f.get("camelot") and (f.get("key_conf") or 0) >= KEY_CONFIDENT)
+
+
 def tempo_jump(a: dict | None, b: dict | None) -> float | None:
     """Relative tempo change (log ratio), counting half/double time as the same groove."""
     if not a or not b or not a.get("bpm") or not b.get("bpm"):
@@ -354,7 +735,7 @@ def transition_penalty(a: dict | None, b: dict | None) -> float:
     if jump is not None:
         penalty += min(0.5, max(0.0, jump - 0.04) * 2.5)  # ~4% drift is free, ~25% costs the max
     steps = camelot_steps(a.get("camelot"), b.get("camelot"))
-    if steps is not None and (a.get("bpm_conf") or 0) >= BPM_CONFIDENT and (b.get("bpm_conf") or 0) >= BPM_CONFIDENT:
+    if steps is not None and key_sure(a) and key_sure(b):
         penalty += 0.0 if steps <= 1 else min(0.3, 0.1 * (steps - 1))
     if a.get("energy") is not None and b.get("energy") is not None:
         penalty += 0.6 * max(0.0, abs(a["energy"] - b["energy"]) - 0.1)
@@ -375,7 +756,7 @@ ARCS = {
 ARC_NL = {"build": "opbouwend", "wind_down": "afbouwend", "peak": "met piek", "high": "hoog en strak",
           "steady": "gelijkmatig"}
 DAYPART_ARC = {"ochtend": "build", "middag": "steady", "avond": "peak", "nacht": "wind_down"}
-ARC_WEIGHT = 1.2
+ARC_WEIGHT = 0.6  # a tendency, not a staircase: at 1.2 the 23:00 run became a strict 0.91→0.25 slope and transitions barely counted
 
 
 def arc_for(arc: str | None, daypart: str | None) -> str | None:
@@ -420,7 +801,7 @@ def describe(f: dict | None) -> str:
         parts.append(f"{round(f['bpm'])} bpm")
     e = f.get("energy")
     if e is not None:
-        parts.append("low energy" if e < 0.45 else "high energy" if e > 0.72 else "mid energy")
+        parts.append("low energy" if e < 0.33 else "high energy" if e > 0.67 else "mid energy")
     v = f.get("valence")
     if v is not None and (v < 0.3 or v > 0.7):
         parts.append("dark" if v < 0.3 else "bright")

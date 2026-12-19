@@ -400,11 +400,14 @@ async def health_check() -> HealthResponse:
         plex_connected=media_client.is_connected() if media_client else False,
         llm_configured=_is_llm_configured(config),
         media_server=config.media_server,
-        roon=roon_export.status(),
-        sonic=sonic.status(),
-        audio=audio.status(),
-        listening=listening.status(),
+        **await asyncio.to_thread(_subsystem_status),
     )
+
+
+def _subsystem_status() -> dict[str, Any]:
+    """These read SQLite; off the event loop so a long import can never make the whole server unreachable."""
+    return {"roon": roon_export.status(), "sonic": sonic.status(), "audio": audio.status(),
+            "listening": listening.status()}
 
 
 # =============================================================================
@@ -1051,7 +1054,7 @@ async def schedule_tracks(schedule_id: str) -> dict:
         tracks.append({
             "rating_key": key, "reason": reasons.get(key, ""),
             "bpm": round(f["bpm"]) if f.get("bpm") and (f.get("bpm_conf") or 0) >= audio.BPM_CONFIDENT else None,
-            "camelot": f.get("camelot") if (f.get("bpm_conf") or 0) >= audio.BPM_CONFIDENT else None,
+            "camelot": f.get("camelot") if audio.key_sure(f) else None,
             "energy": round(f["energy"], 2) if f.get("energy") is not None else None,
             "heard": key in heard, "skipped": key in skipped, "banned": key in banned,
             "favourite": (ratings.get(key) or 0) >= 8,
@@ -1071,8 +1074,22 @@ async def listening_week(days: int = Query(7, ge=1, le=31)) -> dict:
         schedules = scheduler.list_schedules()
         runs = {s["id"]: scheduler.history(s["id"], limit=40) for s in schedules}
         keys = {s["id"]: scheduler.recent_run_keys(s["id"], 40) for s in schedules}
-        return listening.week_summary(schedules, runs, keys, days)
+        summary = listening.week_summary(schedules, runs, keys, days)
+        # Fork addition: the clearest thing the run logs show (backend/run_insights.py), if there is one yet
+        from backend import run_insights
+
+        found = run_insights.analyse(runlog.log_dir(), 30)["findings"]
+        summary["finding"] = run_insights.finding_text(found[0]) if found else None
+        return summary
     return await asyncio.to_thread(build)
+
+
+@app.get("/api/insights")
+async def run_insights_endpoint(days: int = Query(30, ge=1, le=365)) -> dict:
+    """Fork addition: what the run logs say (skip rates with their n, clear differences, slow stages)."""
+    from backend import run_insights
+
+    return await asyncio.to_thread(run_insights.analyse, runlog.log_dir(), days)
 
 
 @app.post("/api/schedules/{schedule_id}/cover")

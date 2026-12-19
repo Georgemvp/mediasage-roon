@@ -292,6 +292,7 @@ def generate_playlist_stream(
         track_moods: dict[str, list[str]] = {}
         track_feats: dict[str, dict] = {}
         habit_artists: list[str] = []
+        scores: dict[str, float] = {}
         arc = audio.arc_for(energy_arc, moment_daypart)
         use_sonic = using_cache and sonic.has_moods()
         trace.stage("context", day=day.isoformat(), weekday=moment_weekday, daypart=moment_daypart, moment=moment_text, weather=weather_text, season=season_text,
@@ -522,7 +523,8 @@ def generate_playlist_stream(
         unmatched = [f"{sel.get('artist', '')} - {sel.get('title', '')}" for sel in track_selections
                      if (str(sel.get("artist", "")).lower(), str(sel.get("title", "")).lower()) not in matched_songs]
         trace.stage("match", picks=len(track_selections), matched=len(matched_tracks), wanted=track_count,
-                    unmatched=len(unmatched), unmatched_examples=unmatched[:8])
+                    unmatched=len(unmatched), unmatched_examples=unmatched[:8],
+                    **_pick_ranks(matched_tracks, filtered_tracks, scores))
         if not matched_tracks:
             if track_selections:
                 message = (
@@ -690,15 +692,37 @@ def generate_playlist_stream(
         yield fail(str(e), e)
 
 
+def _pick_ranks(picked: list[Track], candidates: list[Track], scores: dict[str, float]) -> dict:
+    """Where the AI's picks sat in the candidate pool, ranked by score (1 = best). Shows whether a smaller pool
+    would have held them, and how often the AI took one of the random 'explore' tracks (score 0)."""
+    if not scores or not picked:
+        return {}
+    ranked = sorted(candidates, key=lambda t: -scores.get(t.rating_key, 0.0))
+    rank = {t.rating_key: i + 1 for i, t in enumerate(ranked)}
+    ranks = sorted(rank[t.rating_key] for t in picked if t.rating_key in rank)
+    if not ranks:
+        return {}
+    return {
+        "pick_rank_median": ranks[len(ranks) // 2], "pick_rank_p90": ranks[min(len(ranks) - 1, int(len(ranks) * 0.9))],
+        "pick_rank_max": ranks[-1], "picks_in_top_500": sum(1 for r in ranks if r <= 500),
+        "picks_in_top_1000": sum(1 for r in ranks if r <= 1000),
+        "picks_explore": sum(1 for t in picked if scores.get(t.rating_key, 0.0) <= 0),
+        "pool_size": len(candidates),
+    }
+
+
 def _flow_summary(tracks: list[Track], feats: dict[str, dict], arc: str | None) -> dict:
     """How well the final order flows: harmonic steps, tempo jumps and the energy line (for the run log)."""
     steps, jumps = [], []
+    unknown_keys = 0  # transitions where a key is not sure enough to judge: not counted as harmonic or clashing
     for a, b in zip(tracks, tracks[1:]):
         fa, fb = feats.get(a.rating_key), feats.get(b.rating_key)
         step = audio.camelot_steps((fa or {}).get("camelot"), (fb or {}).get("camelot"))
         jump = audio.tempo_jump(fa, fb)
-        if step is not None:
+        if step is not None and audio.key_sure(fa) and audio.key_sure(fb):
             steps.append(step)
+        else:
+            unknown_keys += 1
         if jump is not None:
             jumps.append(abs(jump))
     energy = [round(feats[t.rating_key]["energy"], 2) for t in tracks
@@ -706,6 +730,7 @@ def _flow_summary(tracks: list[Track], feats: dict[str, dict], arc: str | None) 
     return {
         "arc": arc, "analysed": sum(1 for t in tracks if t.rating_key in feats),
         "harmonic": sum(1 for x in steps if x <= 1), "clashing": sum(1 for x in steps if x >= 3),
+        "keys_unsure": unknown_keys,
         "tempo_jump_mean": round(sum(jumps) / len(jumps), 3) if jumps else None,
         "tempo_jump_max": round(max(jumps), 3) if jumps else None,
         "energy": energy,
@@ -719,6 +744,7 @@ You will be given:
 2. A numbered list of tracks that are available in their library
 
 Your task is to select tracks that best match the user's request. For each track, include a brief reason (1 sentence) explaining why it fits.
+The order of the playlist is decided afterwards, so a reason must describe the track itself (its sound, mood, story) and never its place: no "opener", "to close", "after the peak", "first", "last" or "transition".
 
 Guidelines:
 - Select tracks that fit the mood, era, style, and other aspects of the request

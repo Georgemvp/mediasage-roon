@@ -89,3 +89,4 @@ temp/
 .archive/
 specs/
 data/logs/
+.venv-analyse/

@@ -27,7 +27,7 @@ def listens(*rows):
     """rows: (seconds ago, rating_key, duration_s)"""
     now = int(time.time())
     conn = listening._conn()
-    conn.executemany("INSERT INTO listens VALUES (?, ?, ?, ?, ?)",
+    conn.executemany("INSERT INTO listens (listened_at, artist, title, duration_ms, rating_key) VALUES (?, ?, ?, ?, ?)",
                      [(now - ago, f"Artist {k}", f"T{k}", d * 1000, k) for ago, k, d in rows])
     conn.commit()
     conn.close()
@@ -116,7 +116,7 @@ def test_moment_artists(monkeypatch):
     base = int(friday_evening.timestamp())
     if base > now:
         base -= 7 * 86400
-    conn.executemany("INSERT INTO listens VALUES (?, ?, ?, ?, ?)",
+    conn.executemany("INSERT INTO listens (listened_at, artist, title, duration_ms, rating_key) VALUES (?, ?, ?, ?, ?)",
                      [(base + i * 240, "Otis Redding", f"T{i}", 200000, None) for i in range(4)]
                      + [(base + 2000, "Rare", "X", 200000, None)])
     conn.commit()

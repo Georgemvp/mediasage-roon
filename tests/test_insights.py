@@ -54,7 +54,7 @@ def test_week_summary(monkeypatch):
     monkeypatch.setenv("TZ", "UTC")
     now = int(time.time())
     conn = listening._conn()
-    conn.executemany("INSERT INTO listens VALUES (?, ?, ?, ?, ?)",
+    conn.executemany("INSERT INTO listens (listened_at, artist, title, duration_ms, rating_key) VALUES (?, ?, ?, ?, ?)",
                      [(now - 100, "A", "T1", 1, "1"), (now - 300, "A", "T2", 1, "2"), (now - 500, "B", "X", 1, "9")])
     conn.commit()
     conn.close()
