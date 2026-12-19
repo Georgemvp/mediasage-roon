@@ -97,6 +97,7 @@ const state = {
     excludedArtists: [],
     trackCount: 25,
     excludeLive: true,
+    seasonal: 'subtle',  // fork: how much the date counts
     maxTracksToAI: 2000,  // 0 = no limit (fork: 2000 - a mood-ranked pool this size gave clearly better playlists)
     minRating: 0,  // Plex 0-10 scale: 0 = any, 1 = half a star ... 10 = five stars
 
@@ -3380,6 +3381,7 @@ async function handleGenerate() {
         exclude_live: state.excludeLive,
         min_rating: state.minRating,
         max_tracks_to_ai: state.maxTracksToAI,
+        seasonal: state.seasonal,
     };
 
     if (state.mode === 'prompt') {
@@ -6357,3 +6359,8 @@ window.dismissPlayChoice = dismissPlayChoice;
 window.dismissPlaySuccess = dismissPlaySuccess;
 window.dismissUpdateSuccess = dismissUpdateSuccess;
 window.closeBottomSheet = closeBottomSheet;
+
+// Fork addition: time-of-year setting
+document.addEventListener('change', (e) => {
+    if (e.target && e.target.id === 'seasonal-select') state.seasonal = e.target.value;
+});

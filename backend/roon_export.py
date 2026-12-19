@@ -87,6 +87,36 @@ def write_playlist(name: str, tracks: list[dict[str, Any]]) -> dict[str, Any]:
         return {"written": False, "error": str(e)}
 
 
+def _path_for(name: str) -> Path | None:
+    folder = playlist_dir()
+    return Path(folder) / f"{safe_filename(name)}.m3u8" if folder else None
+
+
+def rename_playlist(old: str, new: str) -> bool:
+    """Rename the Roon file with the playlist (Roon sees a new playlist and drops the old one)."""
+    src, dst = _path_for(old), _path_for(new)
+    if not src or not dst or src == dst or not src.exists():
+        return False
+    try:
+        os.replace(src, dst)
+        return True
+    except OSError as e:
+        logger.warning("Renaming Roon playlist '%s' failed: %s", old, e)
+        return False
+
+
+def delete_playlist(name: str) -> bool:
+    path = _path_for(name)
+    if not path or not path.exists():
+        return False
+    try:
+        path.unlink()
+        return True
+    except OSError as e:
+        logger.warning("Deleting Roon playlist '%s' failed: %s", name, e)
+        return False
+
+
 def tracks_from_plex_playlist(playlist: Any) -> list[dict[str, Any]]:
     """Track dicts from a python-plexapi Playlist, in playlist order."""
     tracks = []

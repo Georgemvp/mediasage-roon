@@ -12,7 +12,7 @@ from backend.llm_client import get_llm_client
 from backend.models import GenerateResponse, Track
 from backend.plex_client import PlexQueryError
 from backend.config import get_current_media_client
-from backend import library_cache, sonic
+from backend import library_cache, seasons, sonic
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +198,8 @@ def generate_playlist_stream(
     include_untagged: bool = False,
     save_to_history: bool = True,
     avoid_keys: list[str] | None = None,
+    seasonal: str = "subtle",
+    today=None,
 ) -> Generator[str, None, None]:
     """Generate a playlist with streaming progress updates.
 
@@ -232,6 +234,10 @@ def generate_playlist_stream(
 
         logger.info("Fetching tracks: genres=%s, decades=%s, min_rating=%s, using_cache=%s",
                     genres, decades, min_rating, using_cache)
+        # Fork addition: the date (season, holidays) colours the choice; see backend/seasons.py
+        day = today or seasons.today()
+        season_text = seasons.context(day, seasonal)
+
         # Fork addition: rank the pool by Plex moods / sonic neighbours instead of sampling it blindly
         mood_calls: list = []
         wanted_moods: list[str] = []
@@ -252,6 +258,7 @@ def generate_playlist_stream(
                     request_text = " ".join(filter(None, [
                         prompt, additional_notes,
                         ", ".join(a for a in (refinement_answers or []) if a),
+                        season_text,
                     ]))
                     wanted_moods, mood_response = sonic.choose_moods(llm_client, request_text, sonic.mood_vocabulary())
                     if mood_response is not None:
@@ -260,6 +267,13 @@ def generate_playlist_stream(
                     scores[key] = scores.get(key, 0) + n
                 limit = max_tracks_to_ai if max_tracks_to_ai > 0 else 2000
                 filtered_tracks = sonic.rank_pool(pool, scores, limit, avoid=set(avoid_keys or []))
+                in_pool = {t.rating_key for t in filtered_tracks}
+                avoid = set(avoid_keys or [])
+                seasonal_extra = [t for t in seasons.keyword_tracks(pool, day, seasonal)
+                                  if t.rating_key not in in_pool and t.rating_key not in avoid]
+                if seasonal_extra:
+                    filtered_tracks = filtered_tracks + seasonal_extra
+                    logger.info("Seasonal: %d extra tracks named after the moment", len(seasonal_extra))
                 track_moods = sonic.moods_for(t.rating_key for t in filtered_tracks)
                 logger.info("Sonic pool: %d of %d tracks, moods=%s, scored=%d, avoided=%d",
                             len(filtered_tracks), len(pool), wanted_moods, len(scores), len(avoid_keys or []))
@@ -330,6 +344,9 @@ def generate_playlist_stream(
             answered = [a for a in refinement_answers if a]
             if answered:
                 generation_parts.append(f"User preferences: {', '.join(answered)}")
+
+        if season_text:
+            generation_parts.append(f"Time of year: {season_text}")
 
         if wanted_moods:
             generation_parts.append(f"Target moods (Plex sonic analysis): {', '.join(wanted_moods)}")
@@ -493,6 +510,7 @@ def generate_playlist_stream(
                 "exclude_live": exclude_live,
                 "min_rating": min_rating,
                 "max_tracks_to_ai": max_tracks_to_ai,
+                "seasonal": seasonal,
             }
             if save_to_history:
                 result_id = library_cache.save_result(

@@ -160,6 +160,63 @@ def update_schedule(
     return get_schedule(schedule_id)
 
 
+# Generation fields a schedule's request may change (fork addition)
+EDITABLE_REQUEST_FIELDS = (
+    "prompt", "genres", "decades", "include_untagged", "artists", "exclude_artists", "track_count",
+    "exclude_live", "min_rating", "max_tracks_to_ai", "seasonal",
+)
+
+
+def update_request(schedule_id: str, changes: dict[str, Any]) -> dict[str, Any] | None:
+    """Change what a schedule generates (prompt, filters, size, season); validated as a GenerateRequest."""
+    schedule = get_schedule(schedule_id)
+    if not schedule:
+        return None
+    unknown = set(changes) - set(EDITABLE_REQUEST_FIELDS)
+    if unknown:
+        raise ValueError(f"Cannot change: {', '.join(sorted(unknown))}")
+    merged = {**schedule["request"], **changes}
+    # Answers to refinement questions belong to the old prompt
+    if "prompt" in changes and changes["prompt"] != schedule["request"].get("prompt"):
+        merged["refinement_answers"] = None
+        merged["refinement_questions"] = None
+    request = GenerateRequest(**merged).model_dump(exclude={"seed_track", "additional_notes"})
+    _write(schedule_id, {"request": json.dumps(request)})
+    return get_schedule(schedule_id)
+
+
+def rename(schedule_id: str, title: str) -> dict[str, Any] | None:
+    """Rename the playlist in the media server, the Roon file and the schedule."""
+    from backend import roon_export
+
+    schedule = get_schedule(schedule_id)
+    if not schedule:
+        return None
+    title = title.strip()
+    if not title:
+        raise ValueError("A playlist needs a title")
+    if title == schedule["playlist_title"]:
+        return schedule
+    media_client = get_current_media_client()
+    if not media_client or not hasattr(media_client, "rename_playlist"):
+        raise ScheduleError("Renaming needs a connected Plex server")
+    media_client.rename_playlist(schedule["playlist_id"], title)
+    roon_export.rename_playlist(schedule["playlist_title"], title)
+    _write(schedule_id, {"playlist_title": title})
+    return get_schedule(schedule_id)
+
+
+def delete_playlist_everywhere(schedule: dict[str, Any]) -> dict[str, bool]:
+    """Delete the playlist itself from the media server and Roon (the schedule is deleted separately)."""
+    from backend import roon_export
+
+    media_client = get_current_media_client()
+    plex = False
+    if media_client and hasattr(media_client, "delete_playlist"):
+        plex = media_client.delete_playlist(schedule["playlist_id"])
+    return {"media_server": plex, "roon": roon_export.delete_playlist(schedule["playlist_title"])}
+
+
 def delete_schedule(schedule_id: str) -> bool:
     with _db() as conn:
         return conn.execute("DELETE FROM schedules WHERE id = ?", (schedule_id,)).rowcount > 0

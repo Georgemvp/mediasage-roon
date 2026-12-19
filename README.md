@@ -21,6 +21,16 @@
 > the tracks of the previous run; and the final list is ordered so neighbouring tracks sound alike.
 > Without Plex moods everything falls back to upstream behaviour.
 >
+> **Time of year** (`backend/seasons.py`): each generation, and each scheduled refresh on the day it runs,
+> tells the AI the date, the (meteorological) season and nearby occasions on the Dutch calendar
+> (Sinterklaas, Christmas, New Year's Eve, January, carnival, Easter, King's Day, ...). `seasonal`:
+> `off`, `subtle` (default; a few seasonal tracks at most) or `strong` (holiday tracks welcome); the
+> latter two also add library tracks named after the occasion to the candidate pool.
+>
+> **Schedules** can be renamed (Plex + Roon file), have their prompt/filters/size/season changed
+> (`PATCH /api/schedules/{id}` with `playlist_title` / `request`), and be deleted together with the
+> playlist (`DELETE ...?delete_playlist=true`). `GET /api/seasons/now` shows what the date means today.
+>
 > Docker for Roon: mount the playlist folder at the same path it has on the Plex host, e.g.
 > `/Volumes/Music/_Playlists:/Volumes/Music/_Playlists`, and set `ROON_PLAYLIST_DIR` to that path.
 

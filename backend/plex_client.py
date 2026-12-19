@@ -377,6 +377,22 @@ class PlexClient(BaseMediaClient):
                     continue
         return out
 
+    def rename_playlist(self, playlist_id: str, title: str) -> None:
+        """Fork addition: give a playlist a new title (raises on failure)."""
+        if not self._server:
+            raise RuntimeError(self._error or "Plex not connected")
+        self._server.fetchItem(int(playlist_id)).editTitle(title)
+
+    def delete_playlist(self, playlist_id: str) -> bool:
+        """Fork addition: delete a playlist. False when it was already gone."""
+        if not self._server:
+            raise RuntimeError(self._error or "Plex not connected")
+        try:
+            self._server.fetchItem(int(playlist_id)).delete()
+        except NotFound:
+            return False
+        return True
+
     def get_playlist_track_keys(self, playlist_id: str) -> list[str]:
         """Rating keys currently in a playlist (empty if it is gone)."""
         if not self._server:

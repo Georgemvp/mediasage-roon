@@ -305,6 +305,7 @@ class GenerateRequest(BaseModel):
     exclude_live: bool = True
     min_rating: int = Field(0, ge=0, le=10)  # Plex 0-10 scale (half star = 1); 0 = any
     max_tracks_to_ai: int = 2000  # 0 = no limit (fork: was 500; bigger mood-ranked pools gave better playlists)
+    seasonal: Literal["off", "subtle", "strong"] = "subtle"  # fork: how much the date counts (backend/seasons.py)
 
     @model_validator(mode="after")
     def check_flow(self) -> "GenerateRequest":
@@ -1016,6 +1017,8 @@ class ScheduleUpdateRequest(BaseModel):
     hour: int | None = Field(None, ge=0, le=23)
     weekday: int | None = Field(None, ge=0, le=6)
     timezone: str | None = None
+    playlist_title: str | None = Field(None, min_length=1, max_length=200)  # fork: rename in Plex and Roon
+    request: dict | None = None  # fork: change prompt/filters/size/season (scheduler.EDITABLE_REQUEST_FIELDS)
 
     _check_timezone = field_validator("timezone")(_check_timezone)
 
@@ -1043,6 +1046,7 @@ class ScheduleInfo(BaseModel):
     total_cost: float = 0
     cost_per_run: float = 0  # The last run's, or the original generation's before the first run
     cost_per_month: float = 0
+    request: dict = {}  # fork: the generation parameters each run uses
 
 
 class ScheduleListResponse(BaseModel):

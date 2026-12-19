@@ -95,7 +95,7 @@ from backend.models import (
 )
 from backend.plex_client import PlexClient as PlexClientInstance, get_plex_client, init_plex_client
 from backend.jellyfin_client import JellyfinClient, get_jellyfin_client, init_jellyfin_client
-from backend import genre_groups, library_cache, roon_export, scheduler, sonic
+from backend import genre_groups, library_cache, roon_export, scheduler, seasons, sonic
 from backend.model_catalog import CATALOG_BY_ID, MODEL_CATALOG
 from backend.llm_client import (
     TOKENS_PER_ALBUM,
@@ -852,6 +852,13 @@ async def get_library_status() -> LibraryCacheStatusResponse:
     )
 
 
+@app.get("/api/seasons/now")
+async def season_now(mode: str = "subtle") -> dict:
+    """Fork addition: what the date means for playlists right now (and the text the AI gets)."""
+    day = seasons.today()
+    return {**seasons.describe_nl(day), "prompt": seasons.context(day, mode)}
+
+
 @app.post("/api/moods/sync")
 async def sync_moods() -> dict:
     """Fork addition: re-read Plex moods now (normally ~daily after a library sync)."""
@@ -1124,6 +1131,7 @@ async def generate_playlist_sse(request: GenerateRequest) -> StreamingResponse:
             max_tracks_to_ai=request.max_tracks_to_ai,
             artists=request.artists,
             exclude_artists=request.exclude_artists,
+            seasonal=request.seasonal,
         )
 
     return StreamingResponse(
@@ -2028,7 +2036,21 @@ async def create_schedule(request: ScheduleCreateRequest) -> ScheduleInfo:
 
 @app.patch("/api/schedules/{schedule_id}", response_model=ScheduleInfo)
 async def update_schedule(schedule_id: str, request: ScheduleUpdateRequest) -> ScheduleInfo:
-    """Pause or resume a schedule, or change when it runs."""
+    """Pause or resume a schedule, or change when it runs. Fork: also rename it or change what it generates."""
+    try:
+        if request.request:
+            if not await asyncio.to_thread(scheduler.update_request, schedule_id, request.request):
+                raise HTTPException(status_code=404, detail="Schedule not found")
+        if request.playlist_title:
+            if not await asyncio.to_thread(scheduler.rename, schedule_id, request.playlist_title):
+                raise HTTPException(status_code=404, detail="Schedule not found")
+    except HTTPException:
+        raise
+    except (ValueError, scheduler.ScheduleError) as e:
+        raise HTTPException(status_code=400, detail=str(e)[:300])
+    except Exception as e:
+        logger.exception("Updating schedule %s failed", schedule_id)
+        raise HTTPException(status_code=502, detail=f"Media server: {e}"[:300])
     schedule = await asyncio.to_thread(
         lambda: scheduler.update_schedule(
             schedule_id,
@@ -2045,8 +2067,14 @@ async def update_schedule(schedule_id: str, request: ScheduleUpdateRequest) -> S
 
 
 @app.delete("/api/schedules/{schedule_id}", status_code=204)
-async def delete_schedule(schedule_id: str):
-    """Stop refreshing a playlist. The playlist itself is left as it is."""
+async def delete_schedule(schedule_id: str, delete_playlist: bool = Query(False)):
+    """Stop refreshing a playlist. The playlist itself is left as it is, unless delete_playlist (fork)."""
+    schedule = await asyncio.to_thread(scheduler.get_schedule, schedule_id)
+    if schedule and delete_playlist:
+        try:
+            await asyncio.to_thread(scheduler.delete_playlist_everywhere, schedule)
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Deleting the playlist failed: {e}"[:300])
     if not await asyncio.to_thread(scheduler.delete_schedule, schedule_id):
         raise HTTPException(status_code=404, detail="Schedule not found")
     return Response(status_code=204)
