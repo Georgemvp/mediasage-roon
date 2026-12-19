@@ -6,7 +6,7 @@ import random
 import re
 import time
 from collections.abc import Generator
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from backend.llm_client import get_llm_client
 from backend.models import GenerateResponse, Track
@@ -203,6 +203,8 @@ def generate_playlist_stream(
     moment_weekday: int | None = None,
     moment_daypart: str | None = None,
     use_weather: bool = True,
+    moment_auto: bool = False,
+    now=None,
 ) -> Generator[str, None, None]:
     """Generate a playlist with streaming progress updates.
 
@@ -238,6 +240,8 @@ def generate_playlist_stream(
         logger.info("Fetching tracks: genres=%s, decades=%s, min_rating=%s, using_cache=%s",
                     genres, decades, min_rating, using_cache)
         # Fork addition: the date (season, holidays) colours the choice; see backend/seasons.py
+        if moment_auto and moment_weekday is None:
+            moment_weekday, moment_daypart = dayparts.coming(now)
         day = dayparts.target_day(today or seasons.today(), moment_weekday)
         season_text = seasons.context(day, seasonal)
         # Fork addition: the moment it is for (Friday evening...) and the weather expected then
@@ -247,8 +251,10 @@ def generate_playlist_stream(
             try:
                 if moment_text:
                     start, end, en = dayparts.DAYPARTS[moment_daypart]
+                    # The night after a day falls on the next calendar date
+                    weather_day = day + timedelta(days=1) if start == 0 else day
                     weather_text, weather_now = weather.for_moment(
-                        day, start, end, f"{dayparts.DAY_EN[moment_weekday]} {en}")
+                        weather_day, start, end, f"{dayparts.DAY_EN[moment_weekday]} {en}")
                 elif not today:
                     weather_text, weather_now = weather.for_now()
             except Exception as e:
@@ -537,6 +543,7 @@ def generate_playlist_stream(
                 "moment_weekday": moment_weekday,
                 "moment_daypart": moment_daypart,
                 "use_weather": use_weather,
+                "moment_auto": moment_auto,
             }
             if save_to_history:
                 result_id = library_cache.save_result(
@@ -562,6 +569,8 @@ def generate_playlist_stream(
             "narrative": result.narrative,
             "track_reasons": result.track_reasons,
         }
+        if moment_text:
+            complete_data["moment_label"] = dayparts.label_nl(moment_weekday, moment_daypart).capitalize()
         if result_id:
             complete_data["result_id"] = result_id
             complete_data["schedulable"] = not seed_track

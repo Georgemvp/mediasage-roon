@@ -24,7 +24,9 @@ logger = logging.getLogger(__name__)
 
 MAX_FAILURES = 3
 STALE_RUN = timedelta(hours=1)  # A run marked as running for longer than this died with its process
-RUNS_PER_MONTH = {"daily": 365 / 12, "weekly": 52 / 12}
+RUNS_PER_MONTH = {"daily": 365 / 12, "weekly": 52 / 12, "dayparts": 4 * 365 / 12}
+# Fork addition: "dayparts" runs an hour before each daypart (06, 12, 18, 00) and fills the playlist for it
+DAYPART_RUN_HOURS = (5, 11, 17, 23)
 
 
 class ScheduleError(Exception):
@@ -50,6 +52,12 @@ def next_run_at(frequency: str, hour: int, weekday: int, tz_name: str, after: da
     except Exception:
         zone = ZoneInfo("UTC")
     local = (after or _now()).astimezone(zone)
+    if frequency == "dayparts":
+        for days in (0, 1):
+            for h in DAYPART_RUN_HOURS:
+                slot = (local + timedelta(days=days)).replace(hour=h, minute=0, second=0, microsecond=0)
+                if slot > local:
+                    return slot.astimezone(timezone.utc)
     slot = local.replace(hour=hour, minute=0, second=0, microsecond=0)
     if frequency == "weekly":
         slot += timedelta(days=(weekday - slot.weekday()) % 7)
@@ -164,7 +172,7 @@ def update_schedule(
 EDITABLE_REQUEST_FIELDS = (
     "prompt", "genres", "decades", "include_untagged", "artists", "exclude_artists", "track_count",
     "exclude_live", "min_rating", "max_tracks_to_ai", "seasonal", "moment_weekday", "moment_daypart",
-    "use_weather",
+    "use_weather", "moment_auto",
 )
 
 
@@ -274,7 +282,10 @@ def _generate(request: GenerateRequest, avoid_keys: list[str] | None = None) -> 
             complete = data
     if complete is None or not rating_keys:
         raise ScheduleError("Generation ended without a playlist")
-    return rating_keys, complete.get("narrative") or "", complete.get("estimated_cost") or 0.0
+    narrative = complete.get("narrative") or ""
+    if complete.get("moment_label"):
+        narrative = f"{complete['moment_label']} · {narrative}"
+    return rating_keys, narrative, complete.get("estimated_cost") or 0.0
 
 
 def _refresh(schedule: dict[str, Any]) -> tuple[int, float]:

@@ -863,12 +863,11 @@ async def season_now(mode: str = "subtle") -> dict:
             "weer_prompt": weather_text}
 
 
-class DaypartSetupRequest(BaseModel):
-    """Fork addition: create the weekly daypart playlists that don't exist yet."""
+class DaypartPlaylistRequest(BaseModel):
+    """Fork addition: one playlist that is refilled for every daypart."""
 
-    days: list[int] = [0, 1, 2, 3, 4, 5, 6]
-    dayparts: list[str] = ["ochtend", "middag", "avond", "nacht"]
-    taste: str = Field("", max_length=1000)  # extra wishes for all of them, e.g. "veel soul en jazz"
+    title: str = Field("Dagdeelmix", min_length=1, max_length=200)
+    taste: str = Field("", max_length=1000)  # e.g. "veel soul en jazz, geen hardrock"
     track_count: int = Field(25, ge=5, le=100)
     seasonal: Literal["off", "subtle", "strong"] = "subtle"
     genres: list[str] = []
@@ -881,30 +880,28 @@ class DaypartSetupRequest(BaseModel):
 
 @app.get("/api/dayparts")
 async def dayparts_overview() -> dict:
-    """Fork addition: the week grid (which day x daypart has a playlist) and the setup progress."""
-    have = await asyncio.to_thread(dayparts.existing_moments)
-    grid = [
-        {"weekday": d, "daypart": p, "label": dayparts.label_nl(d, p),
-         "schedule_id": have[(d, p)]["id"] if (d, p) in have else None}
-        for d in range(7) for p in dayparts.DAYPARTS
-    ]
-    return {"grid": grid, "setup": dayparts.state(), "dayparts": list(dayparts.DAYPARTS)}
+    """Fork addition: the daypart now and next, the rolling playlist(s) and creation progress."""
+    from datetime import datetime as _dt
+
+    now_day, now_part = dayparts.at(_dt.now())
+    next_day, next_part = dayparts.coming()
+    rolling = await asyncio.to_thread(dayparts.rolling_schedules)
+    return {
+        "now": dayparts.label_nl(now_day, now_part), "coming": dayparts.label_nl(next_day, next_part),
+        "schedule_ids": [s["id"] for s in rolling], "create": dayparts.state(),
+    }
 
 
-@app.post("/api/dayparts/setup", status_code=202)
-async def dayparts_setup(request: DaypartSetupRequest) -> dict:
-    """Fork addition: start creating the missing daypart playlists in the background."""
+@app.post("/api/dayparts/playlist", status_code=202)
+async def dayparts_playlist(request: DaypartPlaylistRequest) -> dict:
+    """Fork addition: create the rolling daypart playlist in the background (about a minute)."""
     media_client = get_current_media_client()
     if not media_client or not media_client.is_connected():
         raise HTTPException(status_code=503, detail="Media server not connected")
     if not get_llm_client():
         raise HTTPException(status_code=400, detail="No AI provider is configured")
-    try:
-        started = dayparts.setup(request.days, request.dayparts, request.model_dump())
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    if not started:
-        raise HTTPException(status_code=409, detail="Daypart playlists are being created already")
+    if not dayparts.create_rolling(request.model_dump()):
+        raise HTTPException(status_code=409, detail="The daypart playlist is being created already")
     return dayparts.state()
 
 
@@ -1184,6 +1181,7 @@ async def generate_playlist_sse(request: GenerateRequest) -> StreamingResponse:
             moment_weekday=request.moment_weekday,
             moment_daypart=request.moment_daypart,
             use_weather=request.use_weather,
+            moment_auto=request.moment_auto,
         )
 
     return StreamingResponse(

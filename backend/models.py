@@ -309,6 +309,7 @@ class GenerateRequest(BaseModel):
     moment_weekday: int | None = Field(None, ge=0, le=6)  # fork: the day it is for, 0 = Monday (backend/dayparts.py)
     moment_daypart: Literal["ochtend", "middag", "avond", "nacht"] | None = None  # fork: the part of that day
     use_weather: bool = True  # fork: weather forecast for that moment (backend/weather.py)
+    moment_auto: bool = False  # fork: for the coming daypart at generation time (one rolling playlist)
 
     @model_validator(mode="after")
     def check_flow(self) -> "GenerateRequest":
@@ -1003,7 +1004,7 @@ class ScheduleCreateRequest(BaseModel):
 
     result_id: str
     playlist_id: str
-    frequency: Literal["daily", "weekly"]
+    frequency: Literal["daily", "weekly", "dayparts"]
     hour: int = Field(ge=0, le=23)  # Local to `timezone`
     weekday: int = Field(0, ge=0, le=6)  # 0 = Monday; weekly only
     timezone: str = "UTC"  # IANA name, e.g. "America/Denver"
@@ -1016,7 +1017,7 @@ class ScheduleUpdateRequest(BaseModel):
     """Pause, resume or retime a schedule. Omitted fields stay as they are."""
 
     enabled: bool | None = None
-    frequency: Literal["daily", "weekly"] | None = None
+    frequency: Literal["daily", "weekly", "dayparts"] | None = None
     hour: int | None = Field(None, ge=0, le=23)
     weekday: int | None = Field(None, ge=0, le=6)
     timezone: str | None = None

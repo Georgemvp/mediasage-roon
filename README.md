@@ -32,14 +32,12 @@
 > playlist (`DELETE ...?delete_playlist=true`). `GET /api/seasons/now` shows what the date means today.
 >
 > **Dayparts and weather** (`backend/dayparts.py`, `backend/weather.py`): a request can be *for* a moment
-> (`moment_weekday`, `moment_daypart` = ochtend/middag/avond/nacht); the AI then hears what that moment is
-> like (Friday evening: the weekend starts; Sunday afternoon: mellow, a walk...) and the Open-Meteo forecast
-> for it (no key; `WEATHER_LAT`/`WEATHER_LON`, default De Bilt; `WEATHER=off`). `POST /api/dayparts/setup`
-> creates a playlist per day x daypart, each refreshed weekly an hour before its daypart; `GET /api/dayparts`
-> shows the week grid and progress.
->
-> Docker for Roon: mount the playlist folder at the same path it has on the Plex host, e.g.
-> `/Volumes/Music/_Playlists:/Volumes/Music/_Playlists`, and set `ROON_PLAYLIST_DIR` to that path.
+> (`moment_weekday` + `moment_daypart` ochtend/middag/avond/nacht, or `moment_auto` for the coming daypart);
+> the AI hears what that moment is like (Friday evening: the weekend starts; Sunday afternoon: mellow...) and
+> the Open-Meteo forecast for it (no key; `WEATHER_LAT`/`WEATHER_LON`, default De Bilt; `WEATHER=off`).
+> `POST /api/dayparts/playlist` creates ONE playlist ("Dagdeelmix") with the schedule frequency `dayparts`:
+> it is refilled an hour before every daypart (05, 11, 17, 23 o'clock), so Roon shows a single playlist that
+> always fits the moment. `GET /api/dayparts` shows the current and coming daypart.
 
 **AI-powered playlists and album recommendations for Plex and Jellyfin—using only music you actually own.**
 

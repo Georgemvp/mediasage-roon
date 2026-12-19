@@ -18,15 +18,30 @@ def test_vibes_differ_per_moment():
     assert dayparts.context(None, "avond") == "" and dayparts.context(3, "ontbijt") == ""
 
 
-def test_titles_slots_and_target_day():
-    assert dayparts.title(4, "avond") == "Vrijdagavond (dagdeel)"
-    assert dayparts.run_slot(4, "avond") == (4, 17)
-    assert dayparts.run_slot(5, "ochtend") == (5, 5)
-    assert dayparts.run_slot(4, "nacht") == (4, 23)
+def test_moment_at_and_coming():
+    assert dayparts.at(datetime(2026, 12, 25, 19)) == (4, "avond")          # Friday evening
+    assert dayparts.at(datetime(2026, 12, 26, 2)) == (4, "nacht")           # Saturday 02:00 = Friday night
+    assert dayparts.coming(datetime(2026, 12, 25, 17)) == (4, "avond")      # 17:00 run fills Friday evening
+    assert dayparts.coming(datetime(2026, 12, 25, 23)) == (4, "nacht")
+    assert dayparts.coming(datetime(2026, 12, 26, 5)) == (5, "ochtend")
+    assert dayparts.coming(datetime(2026, 12, 26, 9)) == (5, "ochtend")     # made mid-morning: this morning
     sat = date(2026, 12, 19)
     assert dayparts.target_day(sat, 4) == date(2026, 12, 25)
     assert dayparts.target_day(sat, 5) == sat and dayparts.target_day(sat, None) == sat
-    assert dayparts.prompt_for(6, "middag", " veel jazz ") == "Muziek voor zondagmiddag. veel jazz"
+    assert dayparts.prompt_for(" veel jazz ").endswith("weer. veel jazz")
+
+
+def test_dayparts_schedule_slots():
+    from datetime import timezone
+    from zoneinfo import ZoneInfo
+
+    ams = ZoneInfo("Europe/Amsterdam")
+    nxt = scheduler.next_run_at("dayparts", 0, 0, "Europe/Amsterdam", after=datetime(2026, 12, 25, 12, 30, tzinfo=ams))
+    assert nxt.astimezone(ams).hour == 17
+    nxt = scheduler.next_run_at("dayparts", 0, 0, "Europe/Amsterdam", after=datetime(2026, 12, 25, 23, 0, tzinfo=ams))
+    assert nxt.astimezone(ams) == datetime(2026, 12, 26, 5, 0, tzinfo=ams)
+    assert nxt.tzinfo == timezone.utc
+    assert scheduler.RUNS_PER_MONTH["dayparts"] > 120
 
 
 HOURLY = {
@@ -91,31 +106,37 @@ def db(tmp_path, monkeypatch):
     monkeypatch.setattr(library_cache, "_schema_initialized", False)
 
 
-def test_setup_creates_missing_only(db, monkeypatch):
+def test_create_rolling_playlist(db, monkeypatch):
     from backend import config
 
     media = MagicMock()
     media.is_connected.return_value = True
     media.get_machine_identifier.return_value = "srv"
-    media.create_playlist.side_effect = lambda name, keys, desc: {"success": True, "playlist_id": name}
+    media.create_playlist.return_value = {"success": True, "playlist_id": "99"}
     monkeypatch.setattr(config, "get_current_media_client", lambda: media)
     seen = []
-    monkeypatch.setattr(dayparts, "_generate", lambda req: seen.append(req) or (["1", "2"], "n", 0.01))
-
-    scheduler.create_schedule(playlist_id="x", playlist_title="Vrijdagavond (dagdeel)", server_id="srv",
-                              request={"prompt": "p", "genres": [], "decades": [], "moment_weekday": 4,
-                                       "moment_daypart": "avond"},
-                              frequency="weekly", hour=17, weekday=4, tz_name="Europe/Amsterdam")
-    assert dayparts.setup([4, 5], ["avond"], {"taste": "soul", "seasonal": "strong"})
+    monkeypatch.setattr(dayparts, "_generate", lambda req: seen.append(req) or (["1", "2"], "Vrijdagavond · n", 0.02, "Vrijdagavond"))
+    assert dayparts.create_rolling({"taste": "soul", "seasonal": "strong"})
     for _ in range(100):
         if not dayparts.state()["running"]:
             break
         time.sleep(0.02)
-    st = dayparts.state()
-    assert st["created"] == ["zaterdagavond"] and st["skipped"] == ["vrijdagavond"] and not st["errors"]
-    assert seen[0]["moment_weekday"] == 5 and seen[0]["seasonal"] == "strong"
-    assert seen[0]["prompt"] == "Muziek voor zaterdagavond. soul"
-    made = [s for s in scheduler.list_schedules() if s["playlist_title"] == "Zaterdagavond (dagdeel)"][0]
-    assert (made["frequency"], made["weekday"], made["hour"]) == ("weekly", 5, 17)
-    with pytest.raises(ValueError):
-        dayparts.setup([], ["avond"], {})
+    assert dayparts.state()["error"] is None
+    assert seen[0]["moment_auto"] is True and seen[0]["seasonal"] == "strong" and seen[0]["prompt"].endswith("soul")
+    media.create_playlist.assert_called_once_with("Dagdeelmix", ["1", "2"], "Vrijdagavond · n")
+    [s] = dayparts.rolling_schedules()
+    assert s["frequency"] == "dayparts" and s["playlist_title"] == "Dagdeelmix"
+    assert s["cost_per_month"] == pytest.approx(0.02 * 4 * 365 / 12)
+
+
+def test_scheduled_run_labels_the_moment(monkeypatch):
+    from backend.models import GenerateRequest
+
+    def stream(**kwargs):
+        assert kwargs["moment_auto"] is True
+        yield 'event: tracks\ndata: {"batch": [{"rating_key": "9"}], "index": 0}\n\n'
+        yield 'event: complete\ndata: {"estimated_cost": 0.01, "narrative": "n", "moment_label": "Zondagmiddag"}\n\n'
+
+    monkeypatch.setattr(scheduler, "generate_playlist_stream", stream)
+    _, narrative, _ = scheduler._generate(GenerateRequest(prompt="x", genres=[], decades=[], moment_auto=True))
+    assert narrative == "Zondagmiddag · n"

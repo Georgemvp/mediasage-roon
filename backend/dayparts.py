@@ -1,12 +1,12 @@
-"""Fork addition: a playlist for every part of every day, refreshed weekly ("context-aware").
+"""Fork addition: context-aware playlists per daypart ("Dagdeelmix").
 
 Friday evening asks for different music than Saturday morning or Sunday afternoon. A request can
-name the moment it is for (`moment_weekday` 0=Monday..6, `moment_daypart`); the generator then tells
-the AI what that moment is like, and the date context (seasons.py) uses that day.
+name the moment it is for (`moment_weekday` 0=Monday..6, `moment_daypart`), or `moment_auto` for the
+coming daypart at generation time; the generator then tells the AI what that moment is like, and the
+date and weather context use that moment.
 
-`setup()` creates the standard set in the background: one playlist per chosen day x daypart, each
-with a weekly schedule that runs an hour before its daypart starts, so it is fresh when you play it
-and the season/holiday context is that of the day itself.
+`create_rolling()` makes ONE playlist with a "dayparts" schedule: it is refilled an hour before every
+daypart (05, 11, 17, 23 o'clock), so Roon and Plex show a single playlist that always fits the moment.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ import json
 import logging
 import threading
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -29,7 +29,7 @@ DAYPARTS: dict[str, tuple[int, int, str]] = {
 }
 DAY_NL = ["maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag"]
 DAY_EN = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
-TITLE_SUFFIX = " (dagdeel)"
+DEFAULT_TITLE = "Dagdeelmix"
 
 # What a moment tends to be like in a Dutch week; (weekday or kind, daypart) -> vibe
 _VIBES: dict[tuple[str, str], str] = {
@@ -61,11 +61,6 @@ def vibe(weekday: int, daypart: str) -> str:
     return _VIBES.get((kind, daypart)) or _VIBES[("weekday", daypart)]
 
 
-def title(weekday: int, daypart: str) -> str:
-    """'Vrijdagavond (dagdeel)'."""
-    return f"{DAY_NL[weekday].capitalize()}{daypart}{TITLE_SUFFIX}"
-
-
 def label_nl(weekday: int, daypart: str) -> str:
     return f"{DAY_NL[weekday]}{daypart}"
 
@@ -86,45 +81,50 @@ def target_day(today: date, weekday: int | None) -> date:
     return today + timedelta(days=(weekday - today.weekday()) % 7)
 
 
-def run_slot(weekday: int, daypart: str) -> tuple[int, int]:
-    """(weekday, hour) for the weekly refresh: an hour before the daypart starts (night: 23:00 that day)."""
-    start = DAYPARTS[daypart][0]
-    if start == 0:
-        return weekday, 23
-    return weekday, start - 1
+def at(moment: datetime) -> tuple[int, str]:
+    """(weekday, daypart) at a time. Night hours belong to the evening before: Saturday 02:00 is Friday night."""
+    for name, (start, end, _) in DAYPARTS.items():
+        if start <= moment.hour < end:
+            weekday = moment.weekday()
+            if start == 0:
+                weekday = (weekday - 1) % 7
+            return weekday, name
+    raise AssertionError("dayparts cover the whole day")
 
 
-def prompt_for(weekday: int, daypart: str, taste: str = "") -> str:
-    """The (Dutch) prompt stored with the playlist; the moment fields carry the English context."""
-    base = f"Muziek voor {label_nl(weekday, daypart)}."
+def coming(now: datetime | None = None) -> tuple[int, str]:
+    """The daypart a playlist made now is for: the one starting within the next 90 minutes, else the current one.
+
+    Scheduled runs are an hour before a daypart (05, 11, 17, 23), so they fill the playlist for the next one.
+    """
+    return at((now or datetime.now()) + timedelta(minutes=90))
+
+
+def prompt_for(taste: str = "") -> str:
+    """The (Dutch) prompt stored with the rolling playlist; the moment is added at each run."""
+    base = "Muziek die past bij het dagdeel: de dag, het tijdstip, het seizoen en het weer."
     return f"{base} {taste.strip()}".strip() if taste.strip() else base
 
 
 # =============================================================================
-# Creating the standard set
+# Creating the rolling playlist
 # =============================================================================
 
 _lock = threading.Lock()
-_state: dict[str, Any] = {"running": False, "done": 0, "total": 0, "current": None, "errors": [],
-                          "created": [], "skipped": [], "finished_at": None, "cost": 0.0}
+_state: dict[str, Any] = {"running": False, "error": None, "title": None, "finished_at": None}
 
 
 def state() -> dict[str, Any]:
-    return json.loads(json.dumps(_state))
+    return dict(_state)
 
 
-def existing_moments() -> dict[tuple[int, str], dict[str, Any]]:
+def rolling_schedules() -> list[dict[str, Any]]:
     from backend import scheduler
 
-    out = {}
-    for s in scheduler.list_schedules():
-        req = s["request"]
-        if req.get("moment_weekday") is not None and req.get("moment_daypart"):
-            out[(int(req["moment_weekday"]), req["moment_daypart"])] = s
-    return out
+    return [s for s in scheduler.list_schedules() if s["request"].get("moment_auto")]
 
 
-def _generate(request: dict[str, Any]) -> tuple[list[str], str, float]:
+def _generate(request: dict[str, Any]) -> tuple[list[str], str, float, str]:
     from backend.generator import generate_playlist_stream
 
     keys: list[str] = []
@@ -142,10 +142,13 @@ def _generate(request: dict[str, Any]) -> tuple[list[str], str, float]:
             complete = payload
     if not complete or not keys:
         raise RuntimeError("generation ended without tracks")
-    return keys, complete.get("narrative") or "", complete.get("estimated_cost") or 0.0
+    narrative = complete.get("narrative") or ""
+    if complete.get("moment_label"):
+        narrative = f"{complete['moment_label']} · {narrative}"
+    return keys, narrative, complete.get("estimated_cost") or 0.0, complete.get("moment_label") or ""
 
 
-def _create_one(weekday: int, daypart: str, options: dict[str, Any]) -> float:
+def _create(options: dict[str, Any]) -> None:
     from backend import scheduler
     from backend.config import get_current_media_client
     from backend.models import GenerateRequest
@@ -154,54 +157,42 @@ def _create_one(weekday: int, daypart: str, options: dict[str, Any]) -> float:
     if not media_client or not media_client.is_connected():
         raise RuntimeError("media server not connected")
     request = GenerateRequest(
-        prompt=prompt_for(weekday, daypart, options.get("taste", "")),
+        prompt=prompt_for(options.get("taste", "")),
         genres=options.get("genres") or [], decades=options.get("decades") or [],
         exclude_artists=options.get("exclude_artists") or [],
         track_count=options.get("track_count", 25), seasonal=options.get("seasonal", "subtle"),
         max_tracks_to_ai=options.get("max_tracks_to_ai", 2000), min_rating=options.get("min_rating", 0),
-        moment_weekday=weekday, moment_daypart=daypart,
+        moment_auto=True,
     ).model_dump(exclude={"seed_track", "additional_notes"})
-    keys, narrative, cost = _generate(request)
-    name = title(weekday, daypart)
+    keys, narrative, cost, _ = _generate(request)
+    name = (options.get("title") or DEFAULT_TITLE).strip()
     saved = media_client.create_playlist(name, keys, narrative)
     if not saved.get("success"):
         raise RuntimeError(saved.get("error") or "saving the playlist failed")
-    day, hour = run_slot(weekday, daypart)
     scheduler.create_schedule(
         playlist_id=str(saved["playlist_id"]), playlist_title=name, server_id=media_client.get_machine_identifier(),
-        request=request, frequency="weekly", hour=hour, weekday=day, tz_name=options.get("timezone", "Europe/Amsterdam"),
-        cost_per_run=cost,
+        request=request, frequency="dayparts", hour=0, weekday=0,
+        tz_name=options.get("timezone", "Europe/Amsterdam"), cost_per_run=cost,
     )
-    return cost
 
 
-def setup(days: list[int], parts: list[str], options: dict[str, Any]) -> bool:
-    """Create the missing playlists of days x parts in a background thread. False if one is running."""
-    days = sorted({int(d) for d in days if 0 <= int(d) <= 6})
-    parts = [p for p in DAYPARTS if p in set(parts)]
-    if not days or not parts:
-        raise ValueError("choose at least one day and one daypart")
+def create_rolling(options: dict[str, Any]) -> bool:
+    """Make the rolling daypart playlist in the background. False if one is being made."""
     if not _lock.acquire(blocking=False):
         return False
-    have = existing_moments()
-    todo = [(d, p) for d in days for p in parts if (d, p) not in have]
-    _state.update(running=True, done=0, total=len(todo), current=None, errors=[], created=[], cost=0.0,
-                  skipped=[label_nl(d, p) for d in days for p in parts if (d, p) in have], finished_at=None)
+    _state.update(running=True, error=None, title=options.get("title") or DEFAULT_TITLE, finished_at=None)
 
     def work():
         try:
-            for weekday, daypart in todo:
-                _state["current"] = label_nl(weekday, daypart)
-                try:
-                    _state["cost"] += _create_one(weekday, daypart, options)
-                    _state["created"].append(label_nl(weekday, daypart))
-                except Exception as e:
-                    logger.exception("Daypart playlist %s failed", label_nl(weekday, daypart))
-                    _state["errors"].append(f"{label_nl(weekday, daypart)}: {e}"[:200])
-                _state["done"] += 1
+            _create(options)
+        except Exception as e:
+            logger.exception("Creating the daypart playlist failed")
+            _state["error"] = str(e)[:300]
         finally:
-            _state.update(running=False, current=None, finished_at=time.time())
+            _state.update(running=False, finished_at=time.time())
             _lock.release()
 
-    threading.Thread(target=work, name="daypart-setup", daemon=True).start()
+    threading.Thread(target=work, name="daypart-playlist", daemon=True).start()
     return True
+
+
