@@ -361,6 +361,7 @@ def generate_playlist_stream(
 
         matched_tracks: list[Track] = []
         used_keys: set[str] = set()
+        used_songs: set[str] = set()  # fork addition: one version of a song (remaster, alternate take...)
         track_reasons: dict[str, str] = {}
 
         if seed_track:
@@ -379,6 +380,10 @@ def generate_playlist_stream(
                     continue
 
                 if _tracks_match(artist, title, track):
+                    song = song_key(track)
+                    if song in used_songs:
+                        break
+                    used_songs.add(song)
                     matched_tracks.append(track)
                     used_keys.add(track.rating_key)
                     if reason:
@@ -567,6 +572,18 @@ Return ONLY valid JSON:
 {"title": "Creative Title Here", "narrative": "Your brief narrative with 'song names' in single quotes..."}
 
 No markdown formatting, no explanations - just the JSON object."""
+
+
+_VERSION_NOISE = re.compile(r"\s*[\(\[][^\)\]]*[\)\]]|\s+-\s+.*$")
+
+
+def song_key(track: Track) -> str:
+    """Same song regardless of version: title without "(Remastered)", "[Live]", " - 2013 Remaster", and the main artist."""
+    from backend.plex_client import simplify_string
+
+    title = _VERSION_NOISE.sub("", track.title or "") or (track.title or "")
+    artist = re.split(r"[;,&]| feat\.? | with ", (track.artist or "").lower())[0].strip()
+    return f"{simplify_string(artist)}|{simplify_string(title)}"
 
 
 def spread_artists(tracks: list[Track]) -> list[Track]:

@@ -173,3 +173,13 @@ def test_scheduled_refresh_avoids_current_tracks(monkeypatch):
     monkeypatch.setattr(scheduler, "generate_playlist_stream", stream)
     keys, _, _ = scheduler._generate(GenerateRequest(prompt="x", genres=[], decades=[]), ["1", "2"])
     assert keys == ["9"] and seen["avoid_keys"] == ["1", "2"]
+
+
+def test_song_key_ignores_versions():
+    from backend.generator import song_key
+
+    a = Track(rating_key="1", title="Glad Tidings (Alternate Version)", artist="Van Morrison", album="M", duration_ms=1)
+    b = Track(rating_key="2", title="Glad Tidings (2013 Remaster)", artist="Van Morrison", album="M", duration_ms=1)
+    c = Track(rating_key="3", title="Glad Tidings - Live", artist="Van Morrison, Band", album="M", duration_ms=1)
+    d = Track(rating_key="4", title="Moondance", artist="Van Morrison", album="M", duration_ms=1)
+    assert song_key(a) == song_key(b) == song_key(c) != song_key(d)
