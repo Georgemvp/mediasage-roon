@@ -50,6 +50,17 @@ def test_key_confidence():
     assert not audio.key_sure({"camelot": "6A", "key_conf": conf})
 
 
+def test_learned_analyzer_key_counts_when_it_is_sure():
+    m = audio.ANALYZER_KEY_MODEL
+    key, conf, src = audio.reconcile_key("6A", None, None, 0.92, m)
+    assert key == "6A" and conf >= audio.KEY_CONFIDENT and src == "analyzer-hpcp"
+    assert audio.reconcile_key("6A", None, None, 0.5, m)[1] < audio.KEY_CONFIDENT     # unsure: still a guess
+    assert audio.reconcile_key("6A", None, None, 0.95, "krumhansl")[1] == 0.3        # old model: never trusted
+    assert audio.reconcile_key("6A", "8A", 0.85, 0.95, m)[0] == "8A"                 # Essentia still leads
+    # only an Essentia-measured key goes back to the analyzer as an override, never its own estimate
+    assert not audio.reconcile_key("6A", None, None, 0.95, m)[2].startswith("essentia")
+
+
 def test_unsure_keys_do_not_cost_a_transition():
     a = {"camelot": "1A", "key_conf": 0.3, "bpm": 120, "bpm_conf": 0.9, "energy": 0.5}
     b = {"camelot": "7B", "key_conf": 0.3, "bpm": 120, "bpm_conf": 0.9, "energy": 0.5}

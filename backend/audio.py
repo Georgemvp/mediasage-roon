@@ -257,18 +257,26 @@ def reconcile_bpm(analyzer: float | None, analyzer_conf: float | None, deezer: f
     return round(srcs[name], 1), 0.25, name
 
 
-def reconcile_key(analyzer: str | None, essentia: str | None,
-                  strength: float | None) -> tuple[str | None, float, str]:
+ANALYZER_KEY_MODEL = "hpcp-learned-v1"   # RoonSage's learned key estimator (analyzer >= 1.1.235)
+
+
+def reconcile_key(analyzer: str | None, essentia: str | None, strength: float | None,
+                  analyzer_conf: float | None = None,
+                  analyzer_model: str | None = None) -> tuple[str | None, float, str]:
     """One key (Camelot) with a confidence: (camelot, confidence 0-1, source).
 
-    Essentia's key strength leads; agreement with the analyzer raises it. The analyzer alone is a guess (0.3):
-    on this library it often swaps major and minor."""
+    Essentia's key strength leads; agreement with the analyzer raises it. The old analyzer alone is a guess (0.3):
+    it agreed with Essentia on ~3 in 10 tracks. The learned estimator reports its own confidence, the chance it
+    agrees with Essentia (held out: 83% at >= 0.7, 93% at >= 0.9); above 0.7 it counts as sure on its own."""
     if essentia:
         s = strength or 0
         conf = 0.8 if s >= 0.8 else 0.6 if s >= 0.65 else 0.35
         if analyzer == essentia:
             return essentia, max(conf, 0.85) if s >= 0.5 else 0.6, "essentia+analyzer"
         return essentia, conf, "essentia"
+    if analyzer and analyzer_model == ANALYZER_KEY_MODEL and analyzer_conf is not None:
+        conf = 0.7 if analyzer_conf >= 0.9 else 0.6 if analyzer_conf >= 0.7 else 0.35
+        return analyzer, conf, "analyzer-hpcp"
     if analyzer:
         return analyzer, 0.3, "analyzer"
     return None, 0.0, ""
@@ -528,7 +536,8 @@ def import_features(force: bool = False) -> dict[str, Any]:
             emb_model = (s.execute("SELECT value FROM meta WHERE key = 'embedding_model'").fetchone() or [None])[0]
         except sqlite3.OperationalError:
             emb_model = None
-        extra = ", ".join(c if c in have else f"NULL AS {c}" for c in ("arousal", "deezer_bpm", "mbid", "match_key"))
+        extra = ", ".join(c if c in have else f"NULL AS {c}" for c in ("arousal", "deezer_bpm", "mbid", "match_key",
+                                                                         "key_conf", "key_model"))
         index: dict[tuple[str, str], list[tuple]] = {}
         for row in s.execute(f"""SELECT album, duration, bpm, bpm_conf, camelot, energy, valence, dance, acoustic,
                                         instrumental, loudness, popularity, tags, moods, embedding, artist, title,
@@ -557,7 +566,8 @@ def import_features(force: bool = False) -> dict[str, Any]:
             bpm, bpm_conf, bpm_src = reconcile_bpm(a_bpm, a_conf, c[18] if c else None,
                                                    k["bpm"] if k else None, k["bpm_conf"] if k else None)
             key, key_conf, key_src = reconcile_key(a_key, k["camelot"] if k else None,
-                                                   k["key_strength"] if k else None)
+                                                   k["key_strength"] if k else None,
+                                                   c[21] if c else None, c[22] if c else None)
             rows[rk] = {
                 "rating_key": rk, "bpm": bpm, "bpm_conf": bpm_conf, "camelot": key, "energy": None,
                 "valence": c[6] if c else None, "dance": c[7] if c else None, "acoustic": c[8] if c else None,
