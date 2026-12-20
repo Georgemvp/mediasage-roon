@@ -184,6 +184,9 @@ def _get_tracks_from_cache_or_plex(
     return tracks
 
 
+RECENT_HOURS = 36   # tracks any playlist got this recently are left out of the next ones
+
+
 def generate_playlist_stream(
     prompt: str | None = None,
     seed_track: Track | None = None,
@@ -363,6 +366,13 @@ def generate_playlist_stream(
                     logger.warning("Listening feedback failed: %s", e)
                     pool_info["feedback_error"] = str(e)[:200]
                 limit = max_tracks_to_ai if max_tracks_to_ai > 0 else 2000
+                # What the other playlists already played today: not again (unless asked for by artist, or the
+                # pool is too small to spare them)
+                if not artists:
+                    recent = runlog.recent_track_keys(RECENT_HOURS) - avoid
+                    if recent and len(pool) - len(avoid) - len(recent) >= 2 * min(limit, len(pool)) // 3:
+                        avoid |= recent
+                        pool_info["recent_avoided"] = len(recent)
                 filtered_tracks = sonic.rank_pool(pool, scores, limit, avoid=avoid)
                 in_pool = {t.rating_key for t in filtered_tracks}
                 seasonal_extra = [t for t in seasons.keyword_tracks(pool, day, seasonal)
@@ -676,7 +686,7 @@ def generate_playlist_stream(
             "ok", cost=estimated_cost, tokens=token_count, title=playlist_title,
             tracks=[{"rating_key": t.rating_key, "artist": t.artist, "title": t.title, "year": t.year,
                      "reason": track_reasons.get(t.rating_key, ""),
-                     **{k: (flow_feats.get(t.rating_key) or {}).get(k) for k in ("bpm", "camelot", "energy")}}
+                     **{k: (flow_feats.get(t.rating_key) or {}).get(k) for k in ("bpm", "bpm_conf", "camelot", "key_conf", "energy")}}
                     for t in matched_tracks],
         )
         complete_data["run_id"] = trace.run_id

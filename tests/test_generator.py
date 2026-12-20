@@ -676,3 +676,22 @@ def test_picks_resolve_by_list_number_and_reject_made_up_tracks():
     assert _pick_track({"n": 99, "artist": "The Beatles", "title": "Here Comes The Sun"}, cands, set()) is None
     # already used
     assert _pick_track({"n": 1, "artist": "Air", "title": "Kelly Watch the Stars"}, cands, {"1"}) is None
+
+
+def test_tracks_of_todays_other_playlists_are_left_out(tmp_path, monkeypatch):
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    from backend import runlog
+
+    monkeypatch.setenv("LOG_DIR", str(tmp_path))
+    now = datetime(2026, 12, 20, 14, 0, tzinfo=timezone.utc)
+    lines = [
+        {"at": (now - timedelta(hours=50)).isoformat(), "outcome": "ok", "tracks": [{"rating_key": "old"}]},
+        {"at": (now - timedelta(hours=20)).isoformat(), "outcome": "error", "tracks": [{"rating_key": "failed"}]},
+        {"at": (now - timedelta(hours=6)).isoformat(), "outcome": "ok",
+         "tracks": [{"rating_key": "118715"}, {"rating_key": "2"}]},
+        {"at": (now - timedelta(hours=1)).isoformat(), "outcome": "ok", "tracks": [{"rating_key": "118715"}]},
+    ]
+    (tmp_path / "runs.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+    assert runlog.recent_track_keys(36, now=now) == {"118715", "2"}

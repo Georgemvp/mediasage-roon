@@ -19,7 +19,7 @@ import threading
 import time
 import traceback
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -84,6 +84,25 @@ def read(kind: str, limit: int = 50, **match: Any) -> list[dict[str, Any]]:
             if len(out) >= limit:
                 break
     return out
+
+
+def recent_track_keys(hours: float = 36, now: datetime | None = None) -> set[str]:
+    """Rating keys of every track a successful run put in a playlist in the last `hours`.
+
+    Each schedule already avoids its own previous run; this keeps the favourites from turning up in every
+    playlist of the same day (on 2026-12-20 one song was in all three)."""
+    cutoff = (now or datetime.now(timezone.utc)) - timedelta(hours=hours)
+    keys: set[str] = set()
+    for rec in read("runs", limit=200):
+        try:
+            at = datetime.fromisoformat(rec.get("at", ""))
+        except ValueError:
+            continue
+        if at < cutoff:
+            break
+        if rec.get("outcome") == "ok":
+            keys.update(str(t["rating_key"]) for t in rec.get("tracks") or [] if t.get("rating_key"))
+    return keys
 
 
 class Trace:
