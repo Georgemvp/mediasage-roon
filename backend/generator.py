@@ -13,7 +13,7 @@ from backend.llm_client import get_llm_client
 from backend.models import GenerateResponse, Track
 from backend.plex_client import PlexQueryError
 from backend.config import get_current_media_client
-from backend import audio, dayparts, library_cache, listening, runlog, seasons, sonic, weather
+from backend import audio, dayparts, library_cache, listening, runlog, seasons, sonic, variety, weather
 
 logger = logging.getLogger(__name__)
 
@@ -184,6 +184,8 @@ def _get_tracks_from_cache_or_plex(
     return tracks
 
 
+TASTE_MIN = 8        # tracks played to the end before their sound counts as taste
+TASTE_BONUS = 0.4    # at most; the mood match (1 per mood, model bonus) stays leading
 RECENT_HOURS = 36   # tracks any playlist got this recently are left out of the next ones
 
 
@@ -356,6 +358,13 @@ def generate_playlist_stream(
                     avoid |= leave_out
                     pool_info.update(feedback_scored=len(played), feedback_down=sum(1 for d in played.values() if d < 0),
                                      left_out=len(leave_out))
+                    # A little extra for what sounds like the music you play to the end
+                    taste = list(listening.roon_completed())
+                    if len(taste) >= TASTE_MIN:
+                        taste_bonus = audio.similarity_scores(taste, bonus=TASTE_BONUS)
+                        for key, bonus in taste_bonus.items():
+                            scores[key] = scores.get(key, 0) + bonus
+                        pool_info["taste_seeds"] = len(taste)
                     habit_artists = listening.moment_artists(moment_weekday, moment_daypart)
                     if habit_artists:
                         habits = {a.lower() for a in habit_artists}
@@ -366,13 +375,23 @@ def generate_playlist_stream(
                     logger.warning("Listening feedback failed: %s", e)
                     pool_info["feedback_error"] = str(e)[:200]
                 limit = max_tracks_to_ai if max_tracks_to_ai > 0 else 2000
-                # What the other playlists already played today: not again (unless asked for by artist, or the
-                # pool is too small to spare them)
+                # One version per song (the album original), and the song's earliest year
+                avoided_songs = {variety.song_key(t.artist, t.title) for t in pool if t.rating_key in avoid}
+                pool, dropped = variety.best_versions(pool, scores)
+                avoid |= {t.rating_key for t in pool if variety.song_key(t.artist, t.title) in avoided_songs}
+                pool_info["versions_dropped"] = dropped
+                # What the other playlists already played today: not again, in any version (unless asked for by
+                # artist, or the pool is too small to spare them); their artists count a little less
                 if not artists:
-                    recent = runlog.recent_track_keys(RECENT_HOURS) - avoid
+                    recent_runs = runlog.recent_tracks(RECENT_HOURS)
+                    recent = variety.recent_song_keys(pool, recent_runs) - avoid
                     if recent and len(pool) - len(avoid) - len(recent) >= 2 * min(limit, len(pool)) // 3:
                         avoid |= recent
                         pool_info["recent_avoided"] = len(recent)
+                    penalties = variety.artist_penalties(pool, recent_runs)
+                    for key, p in penalties.items():
+                        scores[key] = scores.get(key, 0) + p
+                    pool_info["artist_penalised"] = len(penalties)
                 filtered_tracks = sonic.rank_pool(pool, scores, limit, avoid=avoid)
                 in_pool = {t.rating_key for t in filtered_tracks}
                 seasonal_extra = [t for t in seasons.keyword_tracks(pool, day, seasonal)

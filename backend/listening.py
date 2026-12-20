@@ -444,7 +444,26 @@ def feedback() -> tuple[dict[str, float], set[str]]:
         if s >= 2 and s > p:
             leave_out.add(key)
         scores[key] = 0.3 * min(p, 4) - 1.0 * s
+    # Played to the end in Roon: a stronger yes than a scrobble (which only needs half the track)
+    for key, n in roon_completed().items():
+        scores[key] = scores.get(key, 0) + COMPLETED_BONUS * min(n, 3)
     return scores, leave_out
+
+
+COMPLETED_BONUS = 0.2
+TASTE_DAYS = 60
+
+
+def roon_completed(days: int = TASTE_DAYS) -> Counter:
+    """How often Roon saw each track played to the end in the last `days`."""
+    try:
+        from backend import roon_plays
+
+        return Counter(rk for _, rk, outcome, _, _ in roon_plays.plays(int(time.time()) - days * 86400)
+                       if rk and outcome == "completed")
+    except Exception as e:
+        logger.warning("Roon plays not read: %s", e)
+        return Counter()
 
 
 def moment_artists(weekday: int | None, daypart: str | None, days: int = 120, limit: int = 8) -> list[str]:

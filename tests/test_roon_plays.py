@@ -125,3 +125,13 @@ def test_joining_mid_track_counts_what_was_already_played():
     roon_plays.observe("z", {**zone("Teardrop", "Massive Attack", 200), "seek_position": 290}, t + 90)
     roon_plays.observe("z", zone("Angel", "Massive Attack", 0), t + 100)
     assert [(p[1], p[2]) for p in roon_plays.plays(0)] == [("1", "completed")]
+
+
+def test_played_to_the_end_counts_more_than_a_scrobble(monkeypatch):
+    t = time.time() - 1000
+    roon_plays.observe("z", {**zone("Teardrop", "Massive Attack", 0), "seek_position": 0}, t)
+    roon_plays.observe("z", {**zone("Teardrop", "Massive Attack", 0), "seek_position": 295}, t + 295)
+    roon_plays.observe("z", zone("Angel", "Massive Attack", 0), t + 300)
+    assert listening.roon_completed() == {"1": 1}
+    scores, _ = listening.feedback()
+    assert scores.get("1") == listening.COMPLETED_BONUS
