@@ -105,3 +105,23 @@ def test_an_unknown_listen_in_the_gap_makes_it_uncertain():
     conn.close()
     r = listening.playlist_report(["1", "2", "3", "4"], since=None)
     assert r["in_order"] and r["skipped"] == 0 and r["uncertain"] == 1
+
+
+def test_the_position_from_seek_events_counts():
+    """roonapi keeps zones_seek_changed's position on the zone, not in now_playing."""
+    t = 1000.0
+    roon_plays.observe("z", {**zone("Teardrop", "Massive Attack", 0), "seek_position": 290}, t)  # previous track's
+    for s in (60, 150, 280):
+        roon_plays.observe("z", {**zone("Teardrop", "Massive Attack", 0), "seek_position": s}, t + s)
+    roon_plays.observe("z", {**zone("Angel", "Massive Attack", 0), "seek_position": 281}, t + 300)
+    roon_plays.observe("z", {**zone("Angel", "Massive Attack", 0), "seek_position": 8}, t + 308)
+    roon_plays.observe("z", zone("Inertia Creeps", "Massive Attack", 0), t + 310)   # next pressed at 0:08
+    assert [(p[1], p[2]) for p in roon_plays.plays(0)] == [("1", "completed"), ("2", "skipped")]
+
+
+def test_joining_mid_track_counts_what_was_already_played():
+    t = 1000.0
+    roon_plays.observe("z", {**zone("Teardrop", "Massive Attack", 200), "seek_position": 200}, t)
+    roon_plays.observe("z", {**zone("Teardrop", "Massive Attack", 200), "seek_position": 290}, t + 90)
+    roon_plays.observe("z", zone("Angel", "Massive Attack", 0), t + 100)
+    assert [(p[1], p[2]) for p in roon_plays.plays(0)] == [("1", "completed")]

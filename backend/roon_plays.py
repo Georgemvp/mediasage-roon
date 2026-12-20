@@ -100,12 +100,21 @@ def observe(zone_id: str, zone: dict[str, Any], now: float | None = None) -> Non
         if not ident[0]:
             _zones.pop(zone_id, None)
             return
-        if cur is None:
-            cur = _zones[zone_id] = {"ident": ident, "title": ident[0], "artist": ident[1], "album": ident[2],
-                                     "length": ident[3], "started": now, "max_seek": 0.0, "playing": playing}
         seek = np_.get("seek_position")
+        if cur is None:
+            # Joined mid-track (a restart): the track started `seek` seconds ago
+            cur = _zones[zone_id] = {"ident": ident, "title": ident[0], "artist": ident[1], "album": ident[2],
+                                     "length": ident[3], "started": now - float(seek or 0), "max_seek": 0.0,
+                                     "playing": playing}
         if seek is not None:
             cur["max_seek"] = max(cur["max_seek"], float(seek))
+        # While playing, Roon reports the position in zones_seek_changed, which roonapi stores on the ZONE
+        # (zone["seek_position"]); now_playing's copy only moves on the next zones_changed. Reading only that
+        # one recorded fully played tracks as skipped at 0 s (TV Speakers, 2026-12-20). The zone value can
+        # still be the previous track's right after a change, so it only counts up to the time elapsed.
+        zseek = zone.get("seek_position")
+        if zseek is not None and float(zseek) <= now - cur["started"] + 5:
+            cur["max_seek"] = max(cur["max_seek"], float(zseek))
         cur["playing"] = playing
 
 
