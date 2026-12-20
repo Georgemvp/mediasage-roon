@@ -327,9 +327,14 @@ def generate_playlist_stream(
                 else:
                     best = max(mood_hits.values(), default=0)
                     sound_seeds = [k for k, n in mood_hits.items() if n >= max(1, best - 1)][:600]
-                if len(sound_seeds) >= (1 if seed_track else 5):
-                    for key, bonus in audio.similarity_scores(sound_seeds).items():
-                        scores[key] = scores.get(key, 0) + bonus
+                sound_bonus: dict[str, float] = {}
+                if not seed_track and wanted_moods:
+                    sound_bonus, model_info = audio.mood_model_scores(wanted_moods, sonic.plex_moods())
+                    pool_info.update(model_info)
+                if not sound_bonus and len(sound_seeds) >= (1 if seed_track else 5):
+                    sound_bonus = audio.similarity_scores(sound_seeds)
+                for key, bonus in sound_bonus.items():
+                    scores[key] = scores.get(key, 0) + bonus
                 pool_info.update(pool=len(pool), moods=wanted_moods, mood_hits=len(mood_hits),
                                  sound_seeds=len(sound_seeds))
                 # Favourites (rated 4+ stars) a little higher
@@ -459,7 +464,10 @@ def generate_playlist_stream(
             generation_parts.append(
                 "Artists the listener often plays at this moment (a hint, not a rule): " + ", ".join(habit_artists))
 
-        generation_parts.append(f"\nSelect {track_count} tracks from this library:\n{track_list}")
+        wanted_picks = track_count + max(3, round(track_count * 0.2))
+        generation_parts.append(
+            f"\nSelect {wanted_picks} tracks from this list, best first (the last few are spares in case a pick "
+            f"cannot be used). Only tracks from this list exist in the library:\n{track_list}")
 
         if playlist_language():
             generation_parts.append(f"Write every reason in {playlist_language()}.")
@@ -496,34 +504,29 @@ def generate_playlist_stream(
         if seed_track:
             used_keys.add(seed_track.rating_key)
 
+        unmatched: list[str] = []
+        duplicates = by_number = 0
         for selection in track_selections:
             if len(matched_tracks) >= track_count:
                 break
+            track = _pick_track(selection, filtered_tracks, used_keys)
+            if track is None:
+                unmatched.append(f"{selection.get('artist', '')} - {selection.get('title', '')}")
+                continue
+            by_number += track is _numbered(selection, filtered_tracks)
+            song = song_key(track)
+            if song in used_songs:
+                duplicates += 1
+                continue
+            used_songs.add(song)
+            matched_tracks.append(track)
+            used_keys.add(track.rating_key)
+            if selection.get("reason"):
+                track_reasons[track.rating_key] = selection["reason"]
 
-            artist = selection.get("artist", "")
-            title = selection.get("title", "")
-            reason = selection.get("reason", "")
-
-            for track in filtered_tracks:
-                if track.rating_key in used_keys:
-                    continue
-
-                if _tracks_match(artist, title, track):
-                    song = song_key(track)
-                    if song in used_songs:
-                        break
-                    used_songs.add(song)
-                    matched_tracks.append(track)
-                    used_keys.add(track.rating_key)
-                    if reason:
-                        track_reasons[track.rating_key] = reason
-                    break
-
-        matched_songs = {(t.artist.lower(), t.title.lower()) for t in matched_tracks}
-        unmatched = [f"{sel.get('artist', '')} - {sel.get('title', '')}" for sel in track_selections
-                     if (str(sel.get("artist", "")).lower(), str(sel.get("title", "")).lower()) not in matched_songs]
         trace.stage("match", picks=len(track_selections), matched=len(matched_tracks), wanted=track_count,
-                    unmatched=len(unmatched), unmatched_examples=unmatched[:8],
+                    unmatched=len(unmatched), unmatched_examples=unmatched[:8], by_number=by_number,
+                    duplicates=duplicates,
                     **_pick_ranks(matched_tracks, filtered_tracks, scores))
         if not matched_tracks:
             if track_selections:
@@ -733,6 +736,9 @@ def _flow_summary(tracks: list[Track], feats: dict[str, dict], arc: str | None) 
         "keys_unsure": unknown_keys,
         "tempo_jump_mean": round(sum(jumps) / len(jumps), 3) if jumps else None,
         "tempo_jump_max": round(max(jumps), 3) if jumps else None,
+        "energy_jump_mean": round(sum(abs(x - y) for x, y in zip(energy, energy[1:])) / (len(energy) - 1), 3)
+        if len(energy) > 1 else None,
+        "energy_jump_max": round(max(abs(x - y) for x, y in zip(energy, energy[1:])), 2) if len(energy) > 1 else None,
         "energy": energy,
     }
 
@@ -755,11 +761,14 @@ Guidelines:
   trust them over what you assume from the title, especially for unknown artists
 - If using a seed track, don't include the seed track itself in the results
 
+Only pick tracks from the numbered list: a track you know but that is not on the list is not in the library.
+
 Return ONLY a JSON array like:
 [
-  {"artist": "Artist Name", "album": "Album Name", "title": "Track Title", "reason": "Brief explanation of why this track fits."},
+  {"n": 412, "artist": "Artist Name", "title": "Track Title", "reason": "Brief explanation of why this track fits."},
   ...
 ]
+where n is the track's number in the list.
 
 No markdown formatting, no explanations - just the JSON array."""
 
@@ -812,6 +821,34 @@ def spread_artists(tracks: list[Track]) -> list[Track]:
         pick = next((i for i, t in enumerate(remaining) if not ordered or key(t) != key(ordered[-1])), 0)
         ordered.append(remaining.pop(pick))
     return ordered
+
+
+def _numbered(selection: dict, candidates: list[Track]) -> Track | None:
+    """The candidate the AI referred to by its list number, if the number is valid and its title roughly agrees
+    (a model can be off by one line; then the name decides)."""
+    from rapidfuzz import fuzz
+    from backend.plex_client import simplify_string
+
+    try:
+        n = int(selection.get("n"))
+    except (TypeError, ValueError):
+        return None
+    if not 1 <= n <= len(candidates):
+        return None
+    track = candidates[n - 1]
+    title = selection.get("title")
+    if title and fuzz.ratio(simplify_string(str(title)), simplify_string(track.title)) < 60:
+        return None
+    return track
+
+
+def _pick_track(selection: dict, candidates: list[Track], used: set[str]) -> Track | None:
+    """A pick: by list number first, then by artist and title."""
+    track = _numbered(selection, candidates)
+    if track is not None and track.rating_key not in used:
+        return track
+    artist, title = str(selection.get("artist", "")), str(selection.get("title", ""))
+    return next((t for t in candidates if t.rating_key not in used and _tracks_match(artist, title, t)), None)
 
 
 def _tracks_match(llm_artist: str, llm_title: str, library_track: Track) -> bool:

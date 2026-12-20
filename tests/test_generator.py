@@ -658,3 +658,21 @@ class TestReportedCost:
         request = save.call_args.kwargs["request"]
         assert request["refinement_answers"] == ["Upbeat", None]
         assert request["refinement_questions"] == ["Energy?", "Era?"]
+
+
+def test_picks_resolve_by_list_number_and_reject_made_up_tracks():
+    from backend.generator import _pick_track
+    from backend.models import Track
+
+    def t(k, artist, title):
+        return Track(rating_key=k, title=title, artist=artist, album="A", duration_ms=1, year=2000, genres=[],
+                     art_url=None)
+
+    cands = [t("1", "Air", "Kelly Watch the Stars"), t("2", "Norah Jones", "Sunrise"), t("3", "Air", "La Femme d'Argent")]
+    assert _pick_track({"n": 2, "artist": "Norah Jones", "title": "Sunrise"}, cands, set()).rating_key == "2"
+    # number off by one: the title decides
+    assert _pick_track({"n": 2, "artist": "Air", "title": "La Femme d'Argent"}, cands, set()).rating_key == "3"
+    # a famous song that is not on the list stays unmatched
+    assert _pick_track({"n": 99, "artist": "The Beatles", "title": "Here Comes The Sun"}, cands, set()) is None
+    # already used
+    assert _pick_track({"n": 1, "artist": "Air", "title": "Kelly Watch the Stars"}, cands, {"1"}) is None

@@ -176,6 +176,18 @@ def moods_for(rating_keys: Iterable[str]) -> dict[str, list[str]]:
         conn.close()
 
 
+def plex_moods() -> dict[str, set[str]]:
+    """Plex's own mood tags per track (not the analyzer's guesses): the ground truth the sound model learns from."""
+    conn = _conn()
+    try:
+        out: dict[str, set[str]] = {}
+        for rk, mood in conn.execute("SELECT rating_key, mood FROM track_moods"):
+            out.setdefault(rk, set()).add(mood)
+        return out
+    finally:
+        conn.close()
+
+
 def mood_vocabulary() -> list[tuple[str, int]]:
     """(mood, track count), most common first."""
     conn = _conn()

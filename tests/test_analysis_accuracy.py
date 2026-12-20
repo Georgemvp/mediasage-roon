@@ -172,3 +172,41 @@ def test_import_writes_only_what_changed():
     assert got == {"1": (0.9, b"\x00\x01"), "2": (0.5, b"\x09"), "4": (0.5, b"\x00\x01")}
     assert [tuple(r) for r in conn.execute("SELECT * FROM audio_tags")] == [("4", "party")]
     conn.close()
+
+
+# ---------------------------------------------------------------- learned mood sound and valence
+
+def _store_vectors(emb):
+    conn = audio._conn()
+    audio._write_features(conn, {k: _row(k, emb=e) for k, e in emb.items()}, [])
+    conn.commit()
+    conn.close()
+    audio._emb_cache.clear()
+
+
+def test_mood_model_reaches_tracks_plex_never_tagged():
+    truth, emb, _, _, _ = synthetic()
+    _store_vectors(emb)
+    tagged = {k: ({"Calm", "Soft"} if truth[int(k)] < -0.3 else {"Loud"}) for k in emb if int(k) % 3 != 2}
+    bonus, info = audio.mood_model_scores(["Calm", "Soft"], tagged, top=300)
+    assert info["mood_model"] == "clap-logistic" and info["mood_model_auc"] > 0.9
+    untagged = [k for k in bonus if k not in tagged]
+    assert untagged and sum(truth[int(k)] < 0 for k in untagged) / len(untagged) > 0.9
+    best = max(bonus, key=bonus.get)
+    assert truth[int(best)] < -1
+
+
+def test_mood_model_steps_aside_without_examples():
+    truth, emb, _, _, _ = synthetic()
+    _store_vectors(emb)
+    bonus, info = audio.mood_model_scores(["Nonexistent"], {k: {"Loud"} for k in emb})
+    assert bonus == {} and info["mood_model"] == "too few examples"
+
+
+def test_valence_model_is_a_percentile_with_its_accuracy():
+    truth, emb, labels, _, _ = synthetic()
+    valence, q = audio.compute_valence(emb, labels)
+    assert q["valence_cv_auc"] > 0.9
+    assert min(valence.values()) == 0.0 and max(valence.values()) == 1.0
+    keys = list(emb)
+    assert np.corrcoef([truth[int(k)] for k in keys], [valence[k] for k in keys])[0, 1] > 0.85
