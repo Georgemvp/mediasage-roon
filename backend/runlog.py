@@ -102,7 +102,8 @@ def recent_tracks(hours: float = 36, now: datetime | None = None) -> list[dict[s
             break
         if rec.get("outcome") == "ok":
             out += [{"rating_key": str(t.get("rating_key") or ""), "artist": t.get("artist"), "title": t.get("title"),
-                     "run": rec.get("run_id"), "schedule": rec.get("schedule"), "title_run": rec.get("title")}
+                     "run": rec.get("run_id"), "schedule": rec.get("schedule"), "title_run": rec.get("title"),
+                     "hours_ago": ((now or datetime.now(timezone.utc)) - at).total_seconds() / 3600}
                     for t in rec.get("tracks") or []]
     return out
 

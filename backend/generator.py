@@ -184,6 +184,7 @@ def _get_tracks_from_cache_or_plex(
     return tracks
 
 
+HABIT_BONUS = 0.4    # artists you often play at this moment (was 0.75: the same ones came back every daypart)
 TASTE_MIN = 8        # tracks played to the end before their sound counts as taste
 TASTE_BONUS = 0.4    # at most; the mood match (1 per mood, model bonus) stays leading
 RECENT_HOURS = 36   # tracks any playlist got this recently are left out of the next ones
@@ -370,7 +371,7 @@ def generate_playlist_stream(
                         habits = {a.lower() for a in habit_artists}
                         for t in pool:
                             if t.artist.lower() in habits:
-                                scores[t.rating_key] = scores.get(t.rating_key, 0) + 0.75
+                                scores[t.rating_key] = scores.get(t.rating_key, 0) + HABIT_BONUS
                 except Exception as e:
                     logger.warning("Listening feedback failed: %s", e)
                     pool_info["feedback_error"] = str(e)[:200]
@@ -383,12 +384,13 @@ def generate_playlist_stream(
                 # What the other playlists already played today: not again, in any version (unless asked for by
                 # artist, or the pool is too small to spare them); their artists count a little less
                 if not artists:
-                    recent_runs = runlog.recent_tracks(RECENT_HOURS)
-                    recent = variety.recent_song_keys(pool, recent_runs) - avoid
+                    recent_runs = runlog.recent_tracks(variety.ARTIST_DAYS * 24)
+                    today = [t for t in recent_runs if t["hours_ago"] <= RECENT_HOURS]
+                    recent = variety.recent_song_keys(pool, today) - avoid
                     if recent and len(pool) - len(avoid) - len(recent) >= 2 * min(limit, len(pool)) // 3:
                         avoid |= recent
                         pool_info["recent_avoided"] = len(recent)
-                    penalties = variety.artist_penalties(pool, recent_runs)
+                    penalties = variety.artist_penalties(pool, recent_runs, RECENT_HOURS)
                     for key, p in penalties.items():
                         scores[key] = scores.get(key, 0) + p
                     pool_info["artist_penalised"] = len(penalties)

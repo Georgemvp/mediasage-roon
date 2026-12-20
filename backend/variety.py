@@ -26,8 +26,10 @@ _COMPILATION = re.compile(
     r"introduction to|definitive|platinum|number ones|no\. 1s|love songs|ballads|soundtrack|compilation)\b", re.I)
 _DECORATION = re.compile(r"[(\[{]([^)\]}]*)[)\]}]|\s-\s(.*)$")
 
-ARTIST_PENALTY = 0.75     # per earlier playlist today the artist was in
-ARTIST_PENALTY_MAX = 1.5
+ARTIST_PENALTY = 0.6      # per earlier playlist the artist was in (in the last ARTIST_DAYS days)
+ARTIST_PENALTY_MAX = 2.0
+ARTIST_DAYS = 4
+ARTIST_OLDER = 0.5        # a playlist older than RECENT_HOURS weighs half
 LONG_TITLE_WORDS = 3      # a title this long is the same song whoever is credited ("Just the Two of Us")
 
 
@@ -106,11 +108,17 @@ def recent_song_keys(pool: list[Any], recent: list[dict]) -> set[str]:
     return out
 
 
-def artist_penalties(pool: list[Any], recent: list[dict]) -> dict[str, float]:
-    """Score penalty per rating key for artists other playlists already used recently (counted per playlist)."""
-    per_run = Counter()
-    for run_artists in {(t.get("run"), primary_artist(t.get("artist") or "")) for t in recent}:
-        per_run[run_artists[1]] += 1
+def artist_penalties(pool: list[Any], recent: list[dict], fresh_hours: float = 36) -> dict[str, float]:
+    """Score penalty per rating key for artists recent playlists already used (counted per playlist; one older
+    than `fresh_hours` weighs half). It outweighs the habit bonus once an artist has just had a turn, so the
+    same favourites do not come back every daypart."""
+    per_run: Counter = Counter()
+    seen: dict[tuple[Any, str], float] = {}
+    for t in recent:
+        key = (t.get("run"), primary_artist(t.get("artist") or ""))
+        seen[key] = min(seen.get(key, 1e9), t.get("hours_ago") or 0.0)
+    for (_, artist), hours in seen.items():
+        per_run[artist] += 1.0 if hours <= fresh_hours else ARTIST_OLDER
     out = {}
     for t in pool:
         n = per_run.get(primary_artist(t.artist), 0)

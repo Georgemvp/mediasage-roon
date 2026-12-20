@@ -46,7 +46,15 @@ def test_artists_from_earlier_playlists_count_a_little_less():
               {"artist": "Al Green", "title": "c", "run": "r2"}, {"artist": "Sade", "title": "d", "run": "r2"}]
     pool = [track("1", "Al Green", "x"), track("2", "Sade", "y"), track("3", "Bonnie Raitt", "z")]
     p = variety.artist_penalties(pool, recent)
-    assert p["1"] == -1.5 and p["2"] == -0.75 and "3" not in p   # per playlist, not per track; capped
+    assert p["1"] == -1.2 and p["2"] == -0.6 and "3" not in p   # per playlist, not per track
+
+
+def test_an_artist_in_every_daypart_sinks_and_older_playlists_weigh_half():
+    recent = [{"artist": "Mark Knopfler", "title": str(i), "run": f"r{i}", "hours_ago": 6 * i} for i in range(8)]
+    p = variety.artist_penalties([track("1", "Mark Knopfler", "x")], recent)
+    assert p["1"] == -variety.ARTIST_PENALTY_MAX                 # 7 playlists in 2 days: capped, beats any habit
+    older = [{"artist": "Beck", "title": "a", "run": "old", "hours_ago": 60}]
+    assert variety.artist_penalties([track("2", "Beck", "y")], older)["2"] == -0.3
 
 
 def test_album_version_is_the_original():

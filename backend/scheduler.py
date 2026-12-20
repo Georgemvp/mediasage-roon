@@ -245,7 +245,8 @@ def delete_schedule(schedule_id: str) -> bool:
 
 
 # Fork addition: how many earlier runs a refresh stays away from (a daypart mix runs 4x a day)
-RECENT_RUNS = {"dayparts": 8, "daily": 4, "weekly": 2}
+# Runs of its own whose tracks a playlist stays away from: about a week (dayparts run four times a day)
+RECENT_RUNS = {"dayparts": 28, "daily": 7, "weekly": 2}
 
 
 _RUN_COLUMNS = {"label": "TEXT", "cost": "REAL", "duration_s": "REAL", "reasons": "TEXT", "report": "TEXT",
@@ -261,7 +262,7 @@ def _ensure_runs(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE schedule_runs ADD COLUMN {column} {kind}")
 
 
-def record_run(schedule_id: str, keys: list[str], keep: int = 12, *, label: str = "", cost: float = 0.0,
+def record_run(schedule_id: str, keys: list[str], keep: int = 30, *, label: str = "", cost: float = 0.0,
                duration_s: float | None = None, reasons: dict[str, str] | None = None, run_id: str = "") -> None:
     """Remember a run: its tracks (to stay away from next time), the AI's reason per track, cost and duration."""
     with _db() as conn:
