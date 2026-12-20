@@ -135,3 +135,21 @@ def test_played_to_the_end_counts_more_than_a_scrobble(monkeypatch):
     assert listening.roon_completed() == {"1": 1}
     scores, _ = listening.feedback()
     assert scores.get("1") == listening.COMPLETED_BONUS
+
+
+def test_a_play_says_which_playlist_it_came_from_and_whether_radio_was_on(tmp_path):
+    import json
+    from datetime import datetime, timezone
+
+    (tmp_path / "logs").mkdir(exist_ok=True)
+    (tmp_path / "logs" / "runs.jsonl").write_text(json.dumps({
+        "at": datetime.now(timezone.utc).isoformat(), "outcome": "ok", "schedule": "Dagdeelmix",
+        "tracks": [{"rating_key": "1", "artist": "Massive Attack", "title": "Teardrop"}]}) + "\n")
+    t = time.time() - 1000
+    radio = {"settings": {"shuffle": False, "auto_radio": True}}
+    roon_plays.observe("z", {**zone("Teardrop", "Massive Attack", 0), **radio}, t)
+    roon_plays.observe("z", {**zone("Angel", "Massive Attack", 0), **radio}, t + 300)
+    roon_plays.observe("z", {**zone("Exchange", "Massive Attack", 0), **radio}, t + 600)
+    plays = [json.loads(line) for line in (tmp_path / "logs" / "plays.jsonl").read_text().splitlines()]
+    assert [(p["title"], p["playlist"], p["auto_radio"]) for p in plays] == [
+        ("Teardrop", "Dagdeelmix", True), ("Angel", None, True)]

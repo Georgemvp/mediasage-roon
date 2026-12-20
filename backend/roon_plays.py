@@ -78,7 +78,21 @@ def _finish(zone_name: str, cur: dict[str, Any]) -> None:
     from backend import runlog
 
     runlog.write("plays", {"zone": zone_name, "artist": cur["artist"], "title": cur["title"], "rating_key": rk,
-                           "length_s": cur["length"], "played_s": round(played, 1), "outcome": outcome})
+                           "length_s": cur["length"], "played_s": round(played, 1), "outcome": outcome,
+                           "playlist": _playlist_of(rk), "shuffle": cur.get("shuffle"),
+                           "auto_radio": cur.get("auto_radio")})
+
+
+def _playlist_of(rk: str | None) -> str | None:
+    """Which recent MediaSage playlist had this track (None: something else, e.g. Roon Radio after the end)."""
+    if not rk:
+        return None
+    from backend import runlog
+
+    for t in runlog.recent_tracks(72):     # newest run first
+        if t["rating_key"] == rk:
+            return t.get("schedule") or t.get("title_run")
+    return None
 
 
 def observe(zone_id: str, zone: dict[str, Any], now: float | None = None) -> None:
@@ -116,6 +130,8 @@ def observe(zone_id: str, zone: dict[str, Any], now: float | None = None) -> Non
         if zseek is not None and float(zseek) <= now - cur["started"] + 5:
             cur["max_seek"] = max(cur["max_seek"], float(zseek))
         cur["playing"] = playing
+        settings = zone.get("settings") or {}
+        cur["shuffle"], cur["auto_radio"] = settings.get("shuffle"), settings.get("auto_radio")
 
 
 def on_state(api) -> Any:
