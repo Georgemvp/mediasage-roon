@@ -224,3 +224,28 @@ def test_mood_model_is_reused_for_the_same_moods_and_kept_after_an_import_withou
     written = audio._write_features(conn, {k: _row(k, emb=e, energy=0.7) for k, e in emb.items()}, [])
     assert written["vectors_changed"] == 0
     conn.close()
+
+
+def apply_head(head, emb_bytes):
+    """What the analyzer does with the calibration file (RoonSage CalibrationBackfill), in Python."""
+    x = np.frombuffer(emb_bytes, dtype="<f4").astype(float)
+    x /= np.linalg.norm(x)
+    s = float(((x - np.array(head["mean"])) / np.array(head["scale"])) @ np.array(head["weights"]) + head["bias"])
+    q = head["quantiles"]
+    return float(np.interp(s, q, np.linspace(0, 1, len(q))))
+
+
+def test_calibration_file_reproduces_mediasage_energy_and_valence(tmp_path, monkeypatch):
+    import json
+    monkeypatch.setenv("ANALYZER_CALIBRATION_PATH", str(tmp_path / "cal.json"))
+    truth, emb, labels, cues, arousal = synthetic()
+    eh, vh = {}, {}
+    energy, _, _ = audio.compute_energy(emb, cues, arousal, labels, head=eh)
+    valence, _ = audio.compute_valence(emb, labels, head=vh)
+    first = audio.write_calibration(eh, vh, {"mk1": [120.0, 0.9, "8A", 0.8]})
+    assert first["changed"] and not audio.write_calibration(eh, vh, {"mk1": [120.0, 0.9, "8A", 0.8]})["changed"]
+    cal = json.loads((tmp_path / "cal.json").read_text())
+    assert cal["embedding_dim"] == 512 and cal["tracks"] == {"mk1": [120.0, 0.9, "8A", 0.8]}
+    for k in list(emb)[:200]:
+        assert abs(apply_head(cal["energy"], emb[k]) - energy[k]) < 0.02
+        assert abs(apply_head(cal["valence"], emb[k]) - valence[k]) < 0.02

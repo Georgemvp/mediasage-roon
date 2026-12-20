@@ -333,7 +333,8 @@ def _cue_matrix(cues: list[tuple]):
 
 
 def compute_energy(embeddings: dict[str, bytes], cues: dict[str, tuple], arousal: dict[str, float],
-                   labels: dict[str, int], folds: int = 5) -> tuple[dict[str, float], dict[str, str], dict]:
+                   labels: dict[str, int], folds: int = 5, head: dict | None = None
+                   ) -> tuple[dict[str, float], dict[str, str], dict]:
     """Energy per track (percentile 0..1), its source, and how well it was checked.
 
     1. CLAP vector -> energy: logistic regression on tracks Plex tags as energetic vs calm, cross-validated.
@@ -368,6 +369,8 @@ def compute_energy(embeddings: dict[str, bytes], cues: dict[str, tuple], arousal
             for k, v in zip(keys, _score(X, w)):
                 logit[k] = float(v)
                 source[k] = "clap"
+            if head is not None:
+                head.update(mean=mu, scale=sd, weights=w)
 
     def fit_to_logit(names: list[str], M) -> tuple[Any, float] | None:
         """Least squares from other measurements onto the CLAP score (where both exist): (coef, R² held out)."""
@@ -416,6 +419,8 @@ def compute_energy(embeddings: dict[str, bytes], cues: dict[str, tuple], arousal
     order = sorted(logit, key=logit.get)
     n = max(len(order) - 1, 1)
     energy = {k: round(i / n, 4) for i, k in enumerate(order)}
+    if head is not None and "weights" in head:
+        head["quantiles"] = [logit[order[round(q * n)]] for q in (i / 100 for i in range(101))]
     quality["sources"] = {s: sum(1 for v in source.values() if v == s) for s in ("clap", "essentia", "arousal")}
     return energy, source, quality
 
@@ -441,7 +446,7 @@ VALENCE_DARK = {"Sad", "Melancholy", "Gloomy", "Dark", "Brooding", "Bleak", "Som
                 "Tense/Anxious", "Ominous"}
 
 
-def compute_valence(embeddings: dict[str, bytes], labels: dict[str, int], folds: int = 5
+def compute_valence(embeddings: dict[str, bytes], labels: dict[str, int], folds: int = 5, head: dict | None = None
                     ) -> tuple[dict[str, float], dict[str, Any]]:
     """Bright (1) vs dark (0) per track with a vector, as a percentile, learned like energy from Plex moods.
     The analyzer's own valence separated Plex's bright and dark tracks with AUC 0.74; this model 0.84 (2026-12-20)."""
@@ -453,7 +458,8 @@ def compute_valence(embeddings: dict[str, bytes], labels: dict[str, int], folds:
         return {}, {}
     X = np.frombuffer(b"".join(embeddings[k] for k in keys), dtype="<f4").reshape(len(keys), -1).astype(float)
     X /= np.maximum(np.linalg.norm(X, axis=1, keepdims=True), 1e-9)
-    X = (X - X.mean(axis=0)) / (X.std(axis=0) + 1e-6)
+    mu, sd = X.mean(axis=0), X.std(axis=0) + 1e-6
+    X = (X - mu) / sd
     index = {k: i for i, k in enumerate(keys)}
     A, y = X[[index[k] for k in lab]], np.array([labels[k] for k in lab], dtype=float)
     fold = np.random.default_rng(7).integers(0, folds, len(lab))
@@ -466,7 +472,13 @@ def compute_valence(embeddings: dict[str, bytes], labels: dict[str, int], folds:
     if auc < 0.75:
         quality["valence_model"] = "analyzer (model too weak)"
         return {}, quality
-    sc = _score(X, _logistic(A, y))
+    w = _logistic(A, y)
+    sc = _score(X, w)
+    if head is not None:
+        n = max(len(sc) - 1, 1)
+        ordered = np.sort(sc)
+        head.update(mean=mu, scale=sd, weights=w,
+                    quantiles=[float(ordered[round(i / 100 * n)]) for i in range(101)])
     ranks = np.empty(len(sc))
     ranks[np.argsort(sc)] = np.arange(len(sc))
     return {k: round(float(r) / max(len(sc) - 1, 1), 3) for k, r in zip(keys, ranks)}, quality
@@ -512,7 +524,11 @@ def import_features(force: bool = False) -> dict[str, Any]:
 
         s = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
         have = {row[1] for row in s.execute("PRAGMA table_info(features)")}
-        extra = ", ".join(c if c in have else f"NULL AS {c}" for c in ("arousal", "deezer_bpm", "mbid"))
+        try:
+            emb_model = (s.execute("SELECT value FROM meta WHERE key = 'embedding_model'").fetchone() or [None])[0]
+        except sqlite3.OperationalError:
+            emb_model = None
+        extra = ", ".join(c if c in have else f"NULL AS {c}" for c in ("arousal", "deezer_bpm", "mbid", "match_key"))
         index: dict[tuple[str, str], list[tuple]] = {}
         for row in s.execute(f"""SELECT album, duration, bpm, bpm_conf, camelot, energy, valence, dance, acoustic,
                                         instrumental, loudness, popularity, tags, moods, embedding, artist, title,
@@ -525,6 +541,7 @@ def import_features(force: bool = False) -> dict[str, Any]:
         s.close()
 
         rows: dict[str, dict[str, Any]] = {}
+        overrides: dict[str, list] = {}
         tags: list[tuple[str, str]] = []
         embeddings: dict[str, bytes] = {}
         cues: dict[str, tuple] = {}
@@ -548,6 +565,12 @@ def import_features(force: bool = False) -> dict[str, Any]:
                 "popularity": c[11] if c else None, "embedding": c[14] if c else None, "key_conf": key_conf,
                 "bpm_source": bpm_src, "key_source": key_src, "energy_source": None, "mbid": c[19] if c else None,
             }
+            if c and c[20]:
+                bpm_ok = bpm is not None and bpm_conf >= BPM_CONFIDENT and ("essentia" in bpm_src or "deezer" in bpm_src)
+                key_ok = key is not None and key_conf >= KEY_CONFIDENT and key_src.startswith("essentia")
+                if bpm_ok or key_ok:
+                    overrides[c[20]] = [round(bpm, 2) if bpm_ok else None, round(bpm_conf, 2) if bpm_ok else None,
+                                        key if key_ok else None, round(key_conf, 2) if key_ok else None]
             if c and c[14]:
                 embeddings[rk] = c[14]
             if k:
@@ -561,14 +584,17 @@ def import_features(force: bool = False) -> dict[str, Any]:
                     if mood in ANALYZER_MOODS and value is not None and value >= MOOD_TAG_MIN:
                         tags.append((rk, ANALYZER_MOODS[mood]))
 
-        energy, energy_src, quality = compute_energy(embeddings, cues, arousal, labels)
-        valence, valence_quality = compute_valence(embeddings, valence_labels)
+        energy_head: dict = {}
+        valence_head: dict = {}
+        energy, energy_src, quality = compute_energy(embeddings, cues, arousal, labels, head=energy_head)
+        valence, valence_quality = compute_valence(embeddings, valence_labels, head=valence_head)
         quality.update(valence_quality)
         for rk, v in valence.items():
             rows[rk]["valence"] = v
         for rk, r in rows.items():
             e = energy.get(rk)
             r["energy"], r["energy_source"] = (round(e, 3) if e is not None else None), energy_src.get(rk)
+        quality["calibration"] = write_calibration(energy_head, valence_head, overrides, emb_model)
         quality.update(
             essentia_checked=len(checks), analyzer_matched=sum(1 for r in rows.values() if r["valence"] is not None),
             bpm_sources=_count(r["bpm_source"] for r in rows.values()),
@@ -600,6 +626,55 @@ def import_features(force: bool = False) -> dict[str, Any]:
         return {"success": False, "error": str(e)}
     finally:
         _lock.release()
+
+
+def calibration_path() -> Path:
+    return Path(os.environ.get("ANALYZER_CALIBRATION_PATH") or library_cache.DATA_DIR / "analyzer-calibration.json")
+
+
+def _head_json(head: dict) -> dict | None:
+    if "weights" not in head or "quantiles" not in head:
+        return None
+    w = [float(x) for x in head["weights"]]
+    return {"mean": [round(float(x), 7) for x in head["mean"]], "scale": [round(float(x), 7) for x in head["scale"]],
+            "weights": [round(x, 7) for x in w[:-1]], "bias": round(w[-1], 7),
+            "quantiles": [round(float(x), 5) for x in head["quantiles"]]}
+
+
+def write_calibration(energy_head: dict, valence_head: dict, overrides: dict[str, list],
+                      embedding_model: str | None = None) -> dict[str, Any]:
+    """The analyzer (RoonSage) applies this to its own rows, so its data is as accurate as MediaSage's:
+
+    - energy / valence heads (only for vectors of `embedding_model`): unit-normalise the CLAP vector, standardise with mean/scale, dot weights + bias, then
+      the percentile from 101 quantiles. The same numbers MediaSage gets, also for tracks analysed later.
+    - tracks: analyzer match_key -> [bpm, bpm_conf, camelot, key_conf] where Essentia or Deezer confirmed a better
+      value (null = keep the analyzer's own).
+    Written only when the content changes; `version` is its hash. Never raises.
+    """
+    import hashlib
+
+    try:
+        body = {"format": 1, "embedding_dim": len(energy_head.get("mean", [])) or None,
+                "embedding_model": embedding_model,  # the heads only fit vectors of this model
+                "energy": _head_json(energy_head), "valence": _head_json(valence_head),
+                "tracks": dict(sorted(overrides.items()))}
+        text = json.dumps(body, separators=(",", ":"), sort_keys=True)
+        version = hashlib.sha1(text.encode()).hexdigest()[:12]
+        path = calibration_path()
+        if path.exists():
+            try:
+                if json.loads(path.read_text()).get("version") == version:
+                    return {"version": version, "changed": False, "tracks": len(overrides)}
+            except ValueError:
+                pass
+        body.update(version=version, created_at=datetime.now(timezone.utc).isoformat())
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(body, separators=(",", ":")))
+        os.replace(tmp, path)
+        return {"version": version, "changed": True, "tracks": len(overrides)}
+    except Exception as e:
+        logger.warning("Writing the analyzer calibration failed: %s", e)
+        return {"error": str(e)[:200]}
 
 
 def _count(values: Iterable[str | None]) -> dict[str, int]:

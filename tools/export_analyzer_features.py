@@ -48,31 +48,37 @@ def main(src: str, dst: str) -> None:
         bpm REAL, bpm_conf REAL, camelot TEXT,
         energy REAL, valence REAL, dance REAL, acoustic REAL, instrumental REAL,
         loudness REAL, popularity INTEGER, tags TEXT, moods TEXT, embedding BLOB,
-        arousal REAL, rms REAL, deezer_bpm REAL, mbid TEXT)""")
+        arousal REAL, rms REAL, deezer_bpm REAL, mbid TEXT, match_key TEXT)""")
     rows = 0
     have = {row[1] for row in s.execute("PRAGMA table_info(track_features)")}
     extra = ", ".join(c if c in have else f"NULL AS {c}" for c in ("deezer_bpm", "recording_mbid"))
-    for r in s.execute(f"""SELECT artist, title, album, duration, bpm, bpm_confidence, camelot, energy,
-                                  attributes, loudness, popularity, tags, moods, embedding, embedding_model, {extra}
+    # Once the analyzer applies MediaSage's calibration it keeps its own measurement in native_*: read that, or
+    # the reconciliation would count its own earlier answer as a second, agreeing source.
+    native = {c: f"COALESCE(native_{c}, {c})" if f"native_{c}" in have else c
+              for c in ("bpm", "bpm_confidence", "camelot")}
+    for r in s.execute(f"""SELECT artist, title, album, duration, {native['bpm']}, {native['bpm_confidence']},
+                                  {native['camelot']}, energy,
+                                  attributes, loudness, popularity, tags, moods, embedding, embedding_model, {extra}, match_key
                            FROM track_features WHERE artist IS NOT NULL AND title IS NOT NULL"""):
         (artist, title, album, duration, bpm, conf, camelot, rms, attrs, loud, pop, tags, moods, emb, model,
-         deezer_bpm, mbid) = r
+         deezer_bpm, mbid, match_key) = r
         a = json.loads(attrs) if attrs else {}
         arousal = a.get("arousal")
         # The analyzer's "energy" is the signal's RMS: it follows the mastering loudness (r = 0.98 with LUFS), not
         # how energetic the music is. MediaSage computes energy itself (backend/audio.py); arousal is the fallback.
         energy = arousal
         kept = sorted({tag_name(t) for t in (json.loads(tags) if tags else []) if t in DESCRIPTIVE})
-        d.execute(f"INSERT INTO features VALUES ({','.join('?' * 21)})", (
+        d.execute(f"INSERT INTO features VALUES ({','.join('?' * 22)})", (
             artist, title, album, duration, bpm, conf, camelot, energy,
             a.get("valence"), a.get("danceability"), a.get("acousticness"), a.get("instrumentalness"),
             loud, pop, json.dumps(kept) if kept else None, moods,
             emb if model == EMBEDDING_MODEL and emb and len(emb) == 2048 else None,
-            arousal, rms, deezer_bpm if deezer_bpm and deezer_bpm > 0 else None, mbid or None,
+            arousal, rms, deezer_bpm if deezer_bpm and deezer_bpm > 0 else None, mbid or None, match_key,
         ))
         rows += 1
     d.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
-    d.execute("INSERT INTO meta VALUES ('source', ?), ('rows', ?)", (os.path.abspath(src), rows))
+    d.execute("INSERT INTO meta VALUES ('source', ?), ('rows', ?), ('embedding_model', ?)",
+              (os.path.abspath(src), rows, EMBEDDING_MODEL))
     d.commit()
     d.close()
     os.replace(tmp, dst)
