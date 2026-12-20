@@ -163,10 +163,12 @@ def test_import_writes_only_what_changed():
     first = audio._write_features(conn, {"1": _row("1"), "2": _row("2"), "3": _row("3")}, [("1", "calm")])
     assert first["inserted"] == 3
     again = audio._write_features(conn, {"1": _row("1"), "2": _row("2"), "3": _row("3")}, [("1", "calm")])
-    assert again == {"inserted": 0, "updated": 0, "vectors_rewritten": 0, "removed": 0, "tags_changed": 0}
+    assert again == {"inserted": 0, "updated": 0, "vectors_rewritten": 0, "removed": 0, "tags_changed": 0,
+                     "vectors_changed": 0}
     changed = audio._write_features(conn, {"1": _row("1", energy=0.9), "2": _row("2", emb=b"\x09"), "4": _row("4")},
                                     [("4", "party")])
-    assert changed == {"inserted": 1, "updated": 1, "vectors_rewritten": 1, "removed": 1, "tags_changed": 2}
+    assert changed == {"inserted": 1, "updated": 1, "vectors_rewritten": 1, "removed": 1, "tags_changed": 2,
+                       "vectors_changed": 3}
     conn.commit()
     got = {r[0]: (r[1], r[2]) for r in conn.execute("SELECT rating_key, energy, embedding FROM audio_features")}
     assert got == {"1": (0.9, b"\x00\x01"), "2": (0.5, b"\x09"), "4": (0.5, b"\x00\x01")}
@@ -210,3 +212,15 @@ def test_valence_model_is_a_percentile_with_its_accuracy():
     assert min(valence.values()) == 0.0 and max(valence.values()) == 1.0
     keys = list(emb)
     assert np.corrcoef([truth[int(k)] for k in keys], [valence[k] for k in keys])[0, 1] > 0.85
+
+
+def test_mood_model_is_reused_for_the_same_moods_and_kept_after_an_import_without_new_vectors():
+    truth, emb, _, _, _ = synthetic()
+    _store_vectors(emb)
+    tagged = {k: ({"Calm", "Soft"} if truth[int(k)] < -0.3 else {"Loud"}) for k in emb if int(k) % 3 != 2}
+    first = audio.mood_model_scores(["Calm", "Soft"], tagged, top=300)
+    assert audio.mood_model_scores(["Soft", "Calm"], tagged, top=300) is first
+    conn = audio._conn()
+    written = audio._write_features(conn, {k: _row(k, emb=e, energy=0.7) for k, e in emb.items()}, [])
+    assert written["vectors_changed"] == 0
+    conn.close()

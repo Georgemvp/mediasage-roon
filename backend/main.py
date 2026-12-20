@@ -940,7 +940,7 @@ async def sync_moods() -> dict:
 @app.post("/api/audio/import")
 async def import_audio_features() -> dict:
     """Fork addition: match the audio analyzer file to the library again (after replacing the file)."""
-    threading.Thread(target=audio.import_features, kwargs={"force": True}, name="audio-import", daemon=True).start()
+    threading.Thread(target=audio.import_now, name="audio-import", daemon=True).start()
     return {"started": True}
 
 

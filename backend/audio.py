@@ -143,6 +143,8 @@ def _write_features(conn, rows: dict[str, dict[str, Any]], tags: list[tuple[str,
         elif not all(_same(a, b) for a, b in zip(prev[:-1], scalars)):
             scalar_updates.append(scalars + (rk,))
     gone = [(rk,) for rk in old if rk not in rows]
+    vectors_changed = (sum(1 for r in inserts if r[-1]) + len(emb_updates)
+                       + sum(1 for (rk,) in gone if old[rk][-1]))
     sets = ",".join(f"{c}=?" for c in _SCALAR_COLUMNS)
     marks = ",".join("?" * (len(_FEATURE_COLUMNS) + 1))
     conn.executemany(f"INSERT OR REPLACE INTO audio_features ({','.join(_FEATURE_COLUMNS)}, emb_hash) "
@@ -156,7 +158,7 @@ def _write_features(conn, rows: dict[str, dict[str, Any]], tags: list[tuple[str,
     conn.executemany("DELETE FROM audio_tags WHERE rating_key=? AND tag=?", old_tags - new_tags)
     conn.executemany("INSERT OR IGNORE INTO audio_tags VALUES (?, ?)", new_tags - old_tags)
     return {"inserted": len(inserts), "updated": len(scalar_updates) + len(hash_backfill), "vectors_rewritten": len(emb_updates),
-            "removed": len(gone), "tags_changed": len(old_tags ^ new_tags)}
+            "removed": len(gone), "tags_changed": len(old_tags ^ new_tags), "vectors_changed": vectors_changed}
 
 
 def _conn():
@@ -587,8 +589,8 @@ def import_features(force: bool = False) -> dict[str, Any]:
             conn.commit()
         finally:
             conn.close()
-        if written["inserted"] or written["vectors_rewritten"] or written["removed"]:
-            _emb_cache.clear()
+        if written["vectors_changed"]:
+            _emb_cache.clear()  # only then: reloading the vectors and their reduction costs ~10 s and ~100 MB
         logger.info("Audio features: %d of %d library tracks (%d with a sound vector, %d checked by Essentia); "
                     "written %s; energy model %s", len(rows), len(library), embedded, len(checks), written, quality)
         return {"success": True, "matched": len(rows), "embedded": embedded, "library": len(library),
@@ -613,6 +615,21 @@ def import_if_due() -> None:
         import_features()
     except Exception:
         logger.exception("Audio feature import step failed")
+    warm()
+
+
+def import_now() -> None:
+    """POST /api/audio/import: a forced import, then warm the vectors again."""
+    import_features(force=True)
+    warm()
+
+
+def warm() -> None:
+    """Load the sound vectors and their reduction now, in the background, so the first playlist does not wait."""
+    try:
+        _reduced()
+    except Exception:
+        logger.exception("Warming the sound vectors failed")
 
 
 def status() -> dict[str, Any]:
@@ -703,8 +720,8 @@ def _reduced():
     mean = matrix.mean(axis=0)
     sample = matrix[np.random.default_rng(1).choice(len(keys), min(15000, len(keys)), replace=False)] - mean
     basis = np.linalg.svd(sample, full_matrices=False)[2][:128]
-    reduced = (matrix @ basis.T).astype(float)  # no centred copy of the full matrix (117 MB); standardising
-    reduced = (reduced - reduced.mean(axis=0)) / (reduced.std(axis=0) + 1e-9)  # removes the offset anyway
+    reduced = matrix @ basis.T  # no centred copy of the full matrix (117 MB); standardising removes the offset
+    reduced = ((reduced - reduced.mean(axis=0)) / (reduced.std(axis=0) + 1e-9)).astype(np.float32)  # 29 MB
     _emb_cache["reduced"] = reduced
     return reduced
 
@@ -729,6 +746,10 @@ def mood_model_scores(wanted: list[str], tagged: dict[str, set[str]], top: int =
         reduced = _reduced()
         keys, _, index, _ = _embeddings()
         want = set(wanted)
+        cache_key = (frozenset(want), len(tagged), top, bonus)
+        models = _emb_cache.setdefault("mood_models", {})
+        if cache_key in models:  # same moods again (a daypart mix asks the same few sets): no training at all
+            return models[cache_key]
         rows = [(index[k], len(m & want)) for k, m in tagged.items() if k in index]
         if reduced is None or not want or len(rows) < 500:
             return {}, {"mood_model": "too little data"}
@@ -740,20 +761,25 @@ def mood_model_scores(wanted: list[str], tagged: dict[str, set[str]], top: int =
         if y.sum() < MOOD_MODEL_MIN or y.sum() == len(y):
             return {}, {"mood_model": "too few examples", "positives": int(y.sum())}
         test = np.random.default_rng(11).random(len(idx)) < 0.25
-        w = _logistic(reduced[idx[~test]], y[~test], iterations=10)
-        auc = _auc(_score(reduced[idx[test]], w), y[test])
+        reduced_lab = reduced[idx].astype(float)
+        w = _logistic(reduced_lab[~test], y[~test], iterations=10)
+        auc = _auc(_score(reduced_lab[test], w), y[test])
         info = {"mood_model": "clap-logistic", "positives": int(y.sum()), "labelled": len(idx),
                 "mood_model_auc": round(auc, 3)}
         if not auc >= 0.62:  # no better than a hunch: let the centroid decide
             info["mood_model"] = "too weak"
             return {}, info
-        w = _logistic(reduced[idx], y, iterations=10)
-        sims = _score(reduced, w)
+        w = _logistic(reduced_lab, y, iterations=10)
+        sims = reduced @ w[:-1].astype(np.float32) + w[-1]  # no 57k x 129 float64 temporary
         top = min(top, len(keys))
         best = np.argpartition(-sims, top - 1)[:top]
         lo, hi = float(sims[best].min()), float(sims[best].max())
         span = max(hi - lo, 1e-6)
-        return {keys[i]: bonus * (0.25 + 0.75 * (float(sims[i]) - lo) / span) for i in best}, info
+        result = {keys[i]: bonus * (0.25 + 0.75 * (float(sims[i]) - lo) / span) for i in best}, info
+        if len(models) >= 32:
+            models.pop(next(iter(models)))
+        models[cache_key] = result
+        return result
     except Exception as e:
         logger.warning("Mood sound model failed: %s", e)
         return {}, {"mood_model": f"error: {e}"[:120]}
