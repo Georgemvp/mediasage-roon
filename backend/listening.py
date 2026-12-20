@@ -296,7 +296,12 @@ def playlist_report(keys: list[str], since: datetime | str | None, until: dateti
 
     roon_heard: dict[str, int] = {}
     roon_skipped: set[str] = set()
-    for ts, rk, outcome, _, _ in roon_plays.plays(start, end):
+    titles = _titles(keys)
+    for ts, rk, outcome, _, title in roon_plays.plays_with_titles(start, end):
+        if rk not in position:
+            # Roon's title may have matched another version of a song in this playlist
+            t = audio.norm_title(title or "")
+            rk = next((k for k in keys if titles.get(k) == t), None)
         if rk in position:
             if outcome in ("heard", "completed"):
                 roon_heard.setdefault(rk, ts)
@@ -307,7 +312,6 @@ def playlist_report(keys: list[str], since: datetime | str | None, until: dateti
     cut = cut_short(listens)
     heard_at: dict[str, int] = dict(roon_heard)
     cut_keys: set[str] = set()
-    titles = _titles(keys)
     unmatched: list[tuple[int, str]] = []
     for i, (ts, rk, _, _, title) in enumerate(listens):
         if rk is None:
@@ -332,7 +336,10 @@ def playlist_report(keys: list[str], since: datetime | str | None, until: dateti
         rising = sum(1 for a, b in zip(by_time, by_time[1:]) if position[b] > position[a])
         in_order = rising >= 0.7 * (len(by_time) - 1)
         if in_order:
-            lo, hi = min(position[k] for k in heard), max(position[k] for k in heard)
+            # When Roon watched, only its plays bound the stretch that was listened to: a scrobble of the same
+            # song from another playlist must not turn everything before it into skips
+            bound = [k for k in heard if k in roon_heard] if len(roon_heard) >= 3 else heard
+            lo, hi = min(position[k] for k in bound), max(position[k] for k in bound)
             for k in keys[lo:hi + 1]:
                 if k in heard_at or k in roon_skipped:
                     continue

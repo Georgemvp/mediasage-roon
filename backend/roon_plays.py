@@ -51,7 +51,14 @@ def classify(played_s: float, length_s: float | None, was_playing: bool) -> str:
 
 
 def _rating_key(artist: str, title: str) -> str | None:
-    from backend import listening
+    """The library track Roon is playing. Roon shows its own title ("Brothers in Arms [Edited Version]"), which can
+    match another version of the song than the one in the playlist: a version a recent playlist had wins."""
+    from backend import listening, runlog, variety
+
+    song = variety.song_key(artist, title)
+    for t in runlog.recent_tracks(72):
+        if t["rating_key"] and variety.song_key(t.get("artist") or "", t.get("title") or "") == song:
+            return t["rating_key"]
 
     if time.time() - _index["at"] > 3600:
         conn = library_cache.ensure_db_initialized()
@@ -145,6 +152,18 @@ def on_state(api) -> Any:
         except Exception as e:  # a callback must never break roonapi's thread
             logger.warning("Roon state callback failed: %s", e)
     return callback
+
+
+def plays_with_titles(since: int, until: int | None = None) -> list[tuple[int, str | None, str, str, str]]:
+    """(started_at, rating_key, outcome, artist, title) in time order."""
+    conn = library_cache.ensure_db_initialized()
+    try:
+        _ensure(conn)
+        return [tuple(r) for r in conn.execute(
+            "SELECT started_at, rating_key, outcome, artist, title FROM roon_plays "
+            "WHERE started_at > ? AND started_at <= ? ORDER BY started_at", (since, until or 2**40))]
+    finally:
+        conn.close()
 
 
 def plays(since: int, until: int | None = None) -> list[tuple[int, str | None, str, float | None, float]]:

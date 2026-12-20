@@ -153,3 +153,31 @@ def test_a_play_says_which_playlist_it_came_from_and_whether_radio_was_on(tmp_pa
     plays = [json.loads(line) for line in (tmp_path / "logs" / "plays.jsonl").read_text().splitlines()]
     assert [(p["title"], p["playlist"], p["auto_radio"]) for p in plays] == [
         ("Teardrop", "Dagdeelmix", True), ("Angel", None, True)]
+
+
+def test_roon_counts_another_version_and_a_stray_scrobble_makes_no_skips():
+    """2026-12-20: Roon matched 'Brothers in Arms [Edited Version]' to another library version, and a scrobble of a
+    later song from another playlist turned the unplayed tracks before it into skips."""
+    conn = library_cache.ensure_db_initialized()
+    conn.executemany("INSERT INTO tracks (rating_key, title, artist, album) VALUES (?,?,?,?)", [
+        ("11", "Teardrop (Edit)", "Massive Attack", "Singles"), ("6", "Dissolved Girl", "Massive Attack", "Mezzanine"),
+    ])
+    conn.commit()
+    conn.close()
+    now = int(time.time())
+    since = now - 3600
+    playlist = ["11", "2", "3", "4", "6"]       # the playlist has the edit of Teardrop
+    for i, title in enumerate(("Teardrop", "Angel", "Inertia Creeps")):
+        t = now - 3000 + i * 300
+        roon_plays.observe("z", {**zone(title, "Massive Attack", 0), "seek_position": 0}, t)
+        roon_plays.observe("z", {**zone(title, "Massive Attack", 0), "seek_position": 295}, t + 295)
+    roon_plays.observe("z", {"state": "stopped", "now_playing": None}, now - 2000)
+    lb = listening._conn()
+    lb.execute("INSERT INTO listens (listened_at, artist, title, duration_ms, rating_key) VALUES (?,?,?,?,?)",
+               (now - 100, "Massive Attack", "Dissolved Girl", 300000, "6"))   # from another playlist
+    lb.commit()
+    lb.close()
+    r = listening.playlist_report(playlist, since=__import__("datetime").datetime.fromtimestamp(
+        since, __import__("datetime").timezone.utc))
+    assert {"11", "2", "3"} <= set(r["heard_keys"])
+    assert r["skipped_keys"] == []
