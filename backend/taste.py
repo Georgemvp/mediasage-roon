@@ -2,15 +2,16 @@
 
 What it learns: which *sound* you play, out of everything in your library. A logistic model on the CLAP sound
 vectors (the 128 standardised components of audio._reduced()), trained on the tracks you played (ListenBrainz
-listens, Roon plays to the end, Plex play counts) against a random sample of the rest of your library; tracks you
+listens and Roon plays to the end; Plex play counts are not yours, you listen in Roon) against a random sample of the
+rest of your library; tracks you
 skipped count as extra "no". It is retrained as listens come in, so it follows your taste as it grows and shifts.
 
 How we know it gets better: every training first holds back your last 14 days, trains on what came before, and
 checks how well it would have predicted those 14 days (AUC: 0.5 is guessing, 1.0 perfect). That figure is kept in
 `taste_history`, so you can see it rise over the weeks (/api/health -> taste).
 
-Measured on 2026-12-21 (3,400 listens since June): this model 0.76 (0.73 for tracks never played before) against
-0.71 / 0.66 for the old bonus (the centroid of everything played to the end, which averages a varied taste into a
+Measured on 2026-12-21 (ListenBrainz history back to 2013, of which the last two years are used): this model 0.75
+(0.71 for tracks never played before) against 0.71 / 0.66 for the old bonus (the centroid of everything played to the end, which averages a varied taste into a
 sound you rarely play). Artist and genre affinity made it worse (0.72 / 0.64), and would bring back the same
 artists, so they are left out. A model per daypart was not better yet (too few listens per daypart); it is tried
 at every training and takes part only for a daypart where it predicts better than the overall model.
@@ -30,6 +31,8 @@ from backend import audio, library_cache, listening
 
 logger = logging.getLogger(__name__)
 
+HISTORY_DAYS = 730          # a sliding window: on 2026-12-21 two years predicted best (all since 2013: 0.72,
+                            # 5 years 0.74, 2 years 0.75, 1 year 0.75, 6 months 0.72); taste moves
 MIN_POSITIVES = 150         # tracks you played (with a sound vector) before the model is trusted
 BACKGROUND = 6              # library tracks per played track as "not chosen" (at most 30,000)
 SKIP_WEIGHT = 3             # a skipped track counts this many times as "no"
@@ -64,13 +67,14 @@ def _examples(until: int | None = None) -> tuple[Counter, set[str], dict[str, Co
     tz = listening._tz()
     played: Counter = Counter()
     by_part: dict[str, Counter] = {}
-    for ts, rk, *_ in listening._listens(0, until):
+    since = int((until or time.time()) - HISTORY_DAYS * 86400)
+    for ts, rk, *_ in listening._listens(since, until):
         if rk:
             played[rk] += 1
             by_part.setdefault(dayparts.at(datetime.fromtimestamp(ts, tz))[1], Counter())[rk] += 1
     skipped: set[str] = set()
     try:
-        for ts, rk, outcome, *_ in roon_plays.plays(0, until):
+        for ts, rk, outcome, *_ in roon_plays.plays(since, until):
             if not rk:
                 continue
             if outcome == "completed":
@@ -84,29 +88,10 @@ def _examples(until: int | None = None) -> tuple[Counter, set[str], dict[str, Co
         skipped |= {r[0] for r in conn.execute("SELECT rating_key FROM track_skips")}
     finally:
         conn.close()
-    # Plex play counts (Plexamp and the like, also from before ListenBrainz); for the check only those last played
-    # before `until`
-    for t in library_cache.get_tracks_by_filters(limit=0):
-        if (t.get("view_count") or 0) > 0 and (until is None or (_when(t.get("last_viewed_at")) or until + 1) <= until):
-            played[t["rating_key"]] += min(int(t["view_count"]), 3)
     for rk in list(skipped):
         if played.get(rk, 0) > 2:           # skipped once, but played plenty: still a yes
             skipped.discard(rk)
     return played, skipped, by_part
-
-
-def _when(value) -> float | None:
-    """A Plex time (epoch seconds or ISO text) as epoch seconds."""
-    if value in (None, ""):
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        pass
-    try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return None
 
 
 def _fit(played_rows, skipped_rows, n: int, seed: int = 7):

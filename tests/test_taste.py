@@ -106,9 +106,3 @@ def test_status_shows_the_trend(monkeypatch):
     conn.close()
     s = taste.status()
     assert (s["auc"], s["auc_week_ago"], s["dayparts"], len(s["history"])) == (0.75, 0.72, ["avond"], 2)
-
-
-def test_plex_times_are_read_both_ways():
-    assert taste._when("1797852740") == 1797852740.0
-    assert taste._when("2026-12-21T10:00:00+00:00") == pytest.approx(1797847200.0)
-    assert taste._when(None) is None and taste._when("gisteren") is None

@@ -14,6 +14,7 @@ def db(tmp_path, monkeypatch):
     monkeypatch.setattr(library_cache, "_schema_initialized", False)
     monkeypatch.setenv("LISTENBRAINZ_USER", "someone")
     monkeypatch.setattr(listening, "_last_sync", 0.0)
+    monkeypatch.setattr(listening, "backfill_in_background", lambda: None)   # tested on its own below
 
 
 def library(*tracks):
@@ -144,3 +145,26 @@ def test_fetch_retries_a_broken_body(monkeypatch):
     client.get.side_effect = [error, good2]
     assert listening._fetch(None, client) == []
     error.raise_for_status.assert_not_called()
+
+
+def test_backfill_fetches_the_history_before_the_oldest_listen(monkeypatch):
+    library(("1", "Lonestar", "Norah Jones", "Come Away"))
+    listens((100, "1", 200))
+    now = int(time.time())
+    old = [{"listened_at": now - 86400 * 3000 - i, "track_metadata": {"artist_name": "Norah Jones", "track_name": "Lonestar"}}
+           for i in range(3)]
+    asked = []
+
+    def fake_get(self, url, params=None):
+        asked.append(params)
+        return FakeResponse(old if len(asked) == 1 else [])
+
+    monkeypatch.setattr("httpx.Client.get", fake_get)
+    result = listening.backfill()
+    assert result["success"] and result["new"] == 3 and result["done"]
+    assert asked[0] == {"count": 1000, "max_ts": now - 100} and asked[1]["max_ts"] == now - 86400 * 3000 - 2
+    assert listening.status()["listens"] == 4
+    assert listening.backfill()["skipped"] == "done"          # reached the first listen: never again
+    # Old plays do not count as "played lately" for the per-track bonus
+    scores, _ = listening.feedback()
+    assert scores.get("1", 0) == pytest.approx(0.3)

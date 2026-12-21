@@ -103,6 +103,8 @@ def _conn():
     _ensure(conn)
     if "mbid" not in {row[1] for row in conn.execute("PRAGMA table_info(listens)")}:
         conn.execute("ALTER TABLE listens ADD COLUMN mbid TEXT")
+    if "backfill_done" not in {row[1] for row in conn.execute("PRAGMA table_info(listen_sync)")}:
+        conn.execute("ALTER TABLE listen_sync ADD COLUMN backfill_done INTEGER")
     return conn
 
 
@@ -111,8 +113,8 @@ def _conn():
 # =============================================================================
 
 
-def _fetch(max_ts: int | None, client: httpx.Client) -> list[dict[str, Any]]:
-    params: dict[str, Any] = {"count": 100}
+def _fetch(max_ts: int | None, client: httpx.Client, count: int = 100) -> list[dict[str, Any]]:
+    params: dict[str, Any] = {"count": count}
     if max_ts:
         params["max_ts"] = max_ts
     for attempt in range(2):
@@ -216,13 +218,16 @@ def sync(force: bool = False) -> dict[str, Any]:
             )
             total = conn.execute("SELECT COUNT(*) FROM listens").fetchone()[0]
             top = conn.execute("SELECT MAX(listened_at) FROM listens").fetchone()[0] or newest
-            conn.execute("INSERT OR REPLACE INTO listen_sync VALUES (1, ?, ?, ?, NULL)",
+            conn.execute("INSERT INTO listen_sync (id, synced_at, newest, total, error) VALUES (1, ?, ?, ?, NULL) "
+                         "ON CONFLICT(id) DO UPDATE SET synced_at = excluded.synced_at, newest = excluded.newest, "
+                         "total = excluded.total, error = NULL",
                          (datetime.now(timezone.utc).isoformat(), top, total))
             conn.commit()
         finally:
             conn.close()
         if got:
             logger.info("ListenBrainz: %d new listens (%d stored)", len(got), total)
+        backfill_in_background()
         return {"success": True, "new": len(got), "total": total}
     except Exception as e:
         logger.warning("ListenBrainz sync failed: %s", e)
@@ -239,6 +244,91 @@ def sync(force: bool = False) -> dict[str, Any]:
         return {"success": False, "error": str(e)}
     finally:
         _lock.release()
+
+
+def _rows(page: list[dict[str, Any]]) -> list[tuple]:
+    """(listened_at, artist, title, duration_ms, mbid) per ListenBrainz listen."""
+    out = []
+    for listen in page:
+        meta = listen.get("track_metadata") or {}
+        info = meta.get("additional_info") or {}
+        mbid = (meta.get("mbid_mapping") or {}).get("recording_mbid") or info.get("recording_mbid")
+        out.append((listen.get("listened_at") or 0, meta.get("artist_name") or "", meta.get("track_name") or "",
+                    info.get("duration_ms") or ((info.get("duration") or 0) * 1000) or None, mbid))
+    return out
+
+
+BACKFILL_PAGES = 120     # x 1000 listens per run; ListenBrainz held 49,000 (back to 2013) on 2026-12-21
+_backfill_lock = threading.Lock()
+
+
+def backfill(pages: int = BACKFILL_PAGES) -> dict[str, Any]:
+    """Fetch the history before the oldest stored listen, back to the first one (the first sync only took
+    FIRST_SYNC_DAYS). For the taste model (backend/taste.py), which learns more from years than from months.
+    Remembers when it reached the start. Never raises."""
+    if not enabled():
+        return {"success": False, "error": "LISTENBRAINZ_USER is not set"}
+    if not _backfill_lock.acquire(blocking=False):
+        return {"success": True, "skipped": "running"}
+    try:
+        conn = _conn()
+        try:
+            done = conn.execute("SELECT backfill_done FROM listen_sync WHERE id = 1").fetchone()
+            oldest = conn.execute("SELECT MIN(listened_at) FROM listens").fetchone()[0]
+        finally:
+            conn.close()
+        if done and done[0]:
+            return {"success": True, "skipped": "done"}
+        max_ts, got, reached_start = oldest, 0, False
+        with httpx.Client(timeout=30, headers={"User-Agent": "MediaSage"}) as client:
+            for _ in range(pages):
+                page = _fetch(max_ts, client, count=1000)
+                if not page:
+                    reached_start = True
+                    break
+                rows = _rows(page)
+                conn = _conn()
+                try:
+                    index = _library_index(conn)
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO listens (listened_at, artist, title, duration_ms, rating_key, mbid) "
+                        "VALUES (?, ?, ?, ?, ?, ?)", [(ts, a, t, d, match_key(index, a, t, m), m) for ts, a, t, d, m in rows])
+                    conn.commit()
+                finally:
+                    conn.close()
+                got += len(rows)
+                max_ts = min(r[0] for r in rows)
+        conn = _conn()
+        try:
+            conn.execute("INSERT OR IGNORE INTO listen_sync (id) VALUES (1)")
+            if reached_start:
+                conn.execute("UPDATE listen_sync SET backfill_done = ? WHERE id = 1", (int(time.time()),))
+            total = conn.execute("SELECT COUNT(*) FROM listens").fetchone()[0]
+            conn.execute("UPDATE listen_sync SET total = ? WHERE id = 1", (total,))
+            conn.commit()
+        finally:
+            conn.close()
+        logger.info("ListenBrainz history: %d older listens fetched (%d stored)%s", got, total,
+                    ", reached the first one" if reached_start else "")
+        return {"success": True, "new": got, "total": total, "done": reached_start}
+    except Exception as e:
+        logger.warning("ListenBrainz history fetch failed: %s", e)
+        return {"success": False, "error": str(e)}
+    finally:
+        _backfill_lock.release()
+
+
+def backfill_in_background() -> None:
+    """Start backfill() in a thread unless it finished before; cheap to call at every sync."""
+    if not enabled() or _backfill_lock.locked():
+        return
+    conn = _conn()
+    try:
+        done = conn.execute("SELECT backfill_done FROM listen_sync WHERE id = 1").fetchone()
+    finally:
+        conn.close()
+    if not (done and done[0]):
+        threading.Thread(target=backfill, daemon=True, name="listenbrainz-history").start()
 
 
 def rematch() -> int:
@@ -447,7 +537,8 @@ def feedback() -> tuple[dict[str, float], set[str]]:
     conn = _conn()
     try:
         plays = Counter(dict(conn.execute(
-            "SELECT rating_key, COUNT(*) FROM listens WHERE rating_key IS NOT NULL GROUP BY rating_key")))
+            "SELECT rating_key, COUNT(*) FROM listens WHERE rating_key IS NOT NULL AND listened_at > ? "
+            "GROUP BY rating_key", (int(time.time()) - PLAYS_DAYS * 86400,))))
         skips = Counter(dict(conn.execute("SELECT rating_key, COUNT(*) FROM track_skips GROUP BY rating_key")))
         recent = {r[0] for r in conn.execute(
             "SELECT DISTINCT rating_key FROM listens WHERE rating_key IS NOT NULL AND listened_at > ?",
@@ -468,6 +559,7 @@ def feedback() -> tuple[dict[str, float], set[str]]:
 
 
 COMPLETED_BONUS = 0.2
+PLAYS_DAYS = 365         # plays older than this say little about now (the history goes back to 2013)
 TASTE_DAYS = 60
 
 
@@ -519,6 +611,7 @@ def status() -> dict[str, Any]:
         "synced_at": row["synced_at"] if row else None,
         "newest": datetime.fromtimestamp(row["newest"], timezone.utc).isoformat() if row and row["newest"] else None,
         "error": row["error"] if row else None,
+        "history_complete": bool(row and row["backfill_done"]),
         "roon_plays": _roon_status(),
     }
 
