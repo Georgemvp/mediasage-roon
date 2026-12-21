@@ -72,6 +72,7 @@ def test_restrict_remembers_the_corner_and_describes_it(monkeypatch):
     assert {t.rating_key for t in narrowed} == {str(i) for i in range(11, 20)} | {"x"}
     assert info["discovery_cluster"] == 1 and "Jazz" in text and "1970s" in text and "B, A" not in text
     # Next weeks the same corner is not chosen again
+    assert "Various" not in discovery.describe([track("v", artist="Various Artists")])
     assert discovery.restrict(pool)[1].get("discovery_cluster") == 2
     assert discovery.restrict(pool)[1] == {"discovery": "no corner left"}
 

@@ -160,7 +160,8 @@ def describe(tracks: list[Any]) -> str:
     """A line for the AI: what this corner holds (genres, decades, a few artists)."""
     genres = Counter(g for t in tracks for g in (getattr(t, "genres", None) or []))
     decades = Counter(f"{(t.year // 10) * 10}s" for t in tracks if getattr(t, "year", None))
-    artists = Counter(re.split(r"[;,]| & ", t.artist)[0].strip() for t in tracks if t.artist)
+    names = (re.split(r"[;,]| & ", t.artist)[0].strip() for t in tracks if t.artist)
+    artists = Counter(n for n in names if n and n.lower() not in ("various artists", "various"))
     parts = []
     if genres:
         parts.append("genres " + ", ".join(g for g, _ in genres.most_common(6)))
