@@ -695,3 +695,50 @@ def test_tracks_of_todays_other_playlists_are_left_out(tmp_path, monkeypatch):
     ]
     (tmp_path / "runs.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
     assert runlog.recent_track_keys(36, now=now) == {"118715", "2"}
+
+
+def _run_with_picks(mock_plex_tracks, picks, **kwargs):
+    from backend.generator import generate_playlist_stream
+    from backend.llm_client import LLMResponse
+
+    selection = LLMResponse(content=json.dumps(picks), input_tokens=10, output_tokens=10, model="m")
+    client = MagicMock()
+    client.generate.return_value = selection
+    client.analyze.return_value = LLMResponse(content='{"title": "T", "narrative": "N"}', input_tokens=1,
+                                              output_tokens=1, model="m")
+    client.parse_json_response.side_effect = [picks, {"title": "T", "narrative": "N"}]
+    media = MagicMock()
+    media.get_tracks_by_filters.return_value = mock_plex_tracks[:5]
+    with patch("backend.generator.get_llm_client", return_value=client), \
+            patch("backend.generator.get_current_media_client", return_value=media), \
+            patch("backend.generator.library_cache.has_cached_tracks", return_value=False), \
+            patch("backend.generator.library_cache.save_result", return_value="abc123"):
+        events = _parse_sse_events(generate_playlist_stream(prompt="p", genres=["Rock"], decades=[], **kwargs))
+    prompt = client.generate.call_args.args[0] if client.generate.call_args.args else str(client.generate.call_args)
+    from backend import runlog
+
+    complete = next(data for kind, data in events if kind == "complete")
+    run = runlog.read("runs", run_id=complete["run_id"])[0]
+    return [t["title"] for t in run["tracks"]], prompt
+
+
+def test_scheduled_mix_takes_one_track_per_artist(mock_plex_tracks):
+    picks = [{"artist": "Radiohead", "title": "Fake Plastic Trees"}, {"artist": "Radiohead", "title": "Creep"},
+             {"artist": "Pearl Jam", "title": "Black"}]
+    titles, prompt = _run_with_picks(mock_plex_tracks, picks, track_count=2, save_to_history=False)
+    assert titles.count("Creep") == 0 and set(titles) == {"Fake Plastic Trees", "Black"}
+    assert "at most one track per artist" in prompt
+
+
+def test_one_per_artist_falls_back_when_picks_run_short(mock_plex_tracks):
+    picks = [{"artist": "Radiohead", "title": "Fake Plastic Trees"}, {"artist": "Radiohead", "title": "Creep"},
+             {"artist": "Pearl Jam", "title": "Black"}]
+    titles, _ = _run_with_picks(mock_plex_tracks, picks, track_count=3, save_to_history=False)
+    assert set(titles) == {"Fake Plastic Trees", "Creep", "Black"}
+
+
+def test_ui_requests_may_repeat_artists(mock_plex_tracks):
+    picks = [{"artist": "Radiohead", "title": "Fake Plastic Trees"}, {"artist": "Radiohead", "title": "Creep"}]
+    titles, prompt = _run_with_picks(mock_plex_tracks, picks, track_count=2)
+    assert set(titles) == {"Fake Plastic Trees", "Creep"}
+    assert "at most one track per artist" not in prompt

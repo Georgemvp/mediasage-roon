@@ -495,6 +495,11 @@ def generate_playlist_stream(
             generation_parts.append(
                 "Artists the listener often plays at this moment (a hint, not a rule): " + ", ".join(habit_artists))
 
+        # Scheduled mixes (no artists asked for): one track per artist, so a mix isn't half a few names
+        one_per_artist = not save_to_history and not artists
+        if one_per_artist:
+            generation_parts.append("Pick at most one track per artist.")
+
         wanted_picks = track_count + max(3, round(track_count * 0.2))
         generation_parts.append(
             f"\nSelect {wanted_picks} tracks from this list, best first (the last few are spares in case a pick "
@@ -537,6 +542,8 @@ def generate_playlist_stream(
 
         unmatched: list[str] = []
         duplicates = by_number = 0
+        used_artists: set[str] = set()
+        artist_spares: list[tuple[Track, str]] = []  # second tracks by an artist, used only if picks run short
         for selection in track_selections:
             if len(matched_tracks) >= track_count:
                 break
@@ -549,15 +556,31 @@ def generate_playlist_stream(
             if song in used_songs:
                 duplicates += 1
                 continue
+            artist_key = audio.primary_artist(track.artist)
+            if one_per_artist and artist_key in used_artists:
+                artist_spares.append((track, selection.get("reason") or ""))
+                used_songs.add(song)
+                used_keys.add(track.rating_key)
+                continue
+            used_artists.add(artist_key)
             used_songs.add(song)
             matched_tracks.append(track)
             used_keys.add(track.rating_key)
             if selection.get("reason"):
                 track_reasons[track.rating_key] = selection["reason"]
+        artist_repeats = 0
+        for track, reason in artist_spares:
+            if len(matched_tracks) >= track_count:
+                break
+            matched_tracks.append(track)
+            artist_repeats += 1
+            if reason:
+                track_reasons[track.rating_key] = reason
 
         trace.stage("match", picks=len(track_selections), matched=len(matched_tracks), wanted=track_count,
                     unmatched=len(unmatched), unmatched_examples=unmatched[:8], by_number=by_number,
-                    duplicates=duplicates,
+                    duplicates=duplicates, artist_skipped=len(artist_spares) - artist_repeats,
+                    artist_repeats=artist_repeats,
                     **_pick_ranks(matched_tracks, filtered_tracks, scores))
         if not matched_tracks:
             if track_selections:
