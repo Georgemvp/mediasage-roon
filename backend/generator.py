@@ -73,7 +73,7 @@ def generate_narrative(
     else:
         narrative_prompt = f"Selected tracks:\n{tracks_with_reasons}"
     if playlist_language():
-        narrative_prompt += f"\n\nWrite the title and the narrative in {playlist_language()}."
+        narrative_prompt += f"\n\nWrite the title and the narrative in {playlist_language()}. {language_rules()}"
 
     date_suffix = datetime.now().strftime("%b %Y")
 
@@ -534,7 +534,7 @@ def generate_playlist_stream(
             f"cannot be used). Only tracks from this list exist in the library:\n{track_list}")
 
         if playlist_language():
-            generation_parts.append(f"Write every reason in {playlist_language()}.")
+            generation_parts.append(f"Write every reason in {playlist_language()}. {language_rules()}")
         generation_prompt = "\n\n".join(generation_parts)
 
         # Step 4: Call LLM
@@ -883,6 +883,14 @@ def playlist_language() -> str:
     """Fork addition: PLAYLIST_LANGUAGE (e.g. "Dutch") fixes the language of titles, narratives and reasons;
     unset, the model follows the request (which it does not always do)."""
     return (os.environ.get("PLAYLIST_LANGUAGE") or "").strip()
+
+
+def language_rules() -> str:
+    """Fork addition: the model mixed in foreign or invented words ("perfeitamente", "gentiele") in Dutch text.
+    Spell it out: one language, real words, spelling checked."""
+    lang = playlist_language()
+    return (f"Use only real, correctly spelled {lang} words: no Portuguese, Spanish, Italian or English words mixed in, "
+            f"and no invented words. Song titles and artist names stay as they are. Read your text back once and fix any mistake.")
 
 
 def song_key(track: Track) -> str:
