@@ -216,6 +216,7 @@ def generate_playlist_stream(
     moment_auto: bool = False,
     now=None,
     energy_arc: str = "auto",
+    discovery: bool = False,
     log_context: dict | None = None,
 ) -> Generator[str, None, None]:
     """Generate a playlist with streaming progress updates.
@@ -235,7 +236,7 @@ def generate_playlist_stream(
             "exclude_artists": exclude_artists or [], "track_count": track_count, "min_rating": min_rating,
             "max_tracks_to_ai": max_tracks_to_ai, "seasonal": seasonal, "use_weather": use_weather,
             "moment_weekday": moment_weekday, "moment_daypart": moment_daypart, "moment_auto": moment_auto,
-            "energy_arc": energy_arc, "avoid": len(avoid_keys or []),
+            "energy_arc": energy_arc, "avoid": len(avoid_keys or []), "discovery": discovery,
         },
     )
 
@@ -298,6 +299,7 @@ def generate_playlist_stream(
         track_moods: dict[str, list[str]] = {}
         track_feats: dict[str, dict] = {}
         habit_artists: list[str] = []
+        discovery_text = ""
         lb_picked: set[str] = set()   # tracks that got a ListenBrainz recommendation bonus
         scores: dict[str, float] = {}
         arc = audio.arc_for(energy_arc, moment_daypart)
@@ -311,6 +313,12 @@ def generate_playlist_stream(
                     genres=genres, decades=decades, min_rating=min_rating, exclude_live=exclude_live,
                     limit=0, artists=artists, exclude_artists=exclude_artists, include_untagged=include_untagged,
                 )]
+                if discovery:
+                    yield emit("progress", {"step": "fetching", "message": "Finding a corner you rarely play..."})
+                    from backend import discovery as discovery_mod
+
+                    pool, info, discovery_text = discovery_mod.restrict(pool, remember=not save_to_history)
+                    pool_info.update(info)
                 scores: dict[str, float] = {}
                 if seed_track:
                     wanted_moods = sonic.moods_for([seed_track.rating_key]).get(seed_track.rating_key, [])
@@ -502,7 +510,12 @@ def generate_playlist_stream(
             generation_parts.append(f"Target moods (Plex sonic analysis): {', '.join(wanted_moods)}")
         if arc:
             generation_parts.append(f"Energy shape: {audio.ARCS[arc]}. Pick tracks whose energy covers that range.")
-        if habit_artists:
+        if discovery_text:
+            generation_parts.append(
+                "This is a discovery mix: every listed track comes from one corner of the library (by sound) that the "
+                f"listener rarely plays and has not played in the past year. What is in that corner: {discovery_text}. "
+                "Pick the most rewarding tracks from it, with a few accessible ones as a way in.")
+        if habit_artists and not discovery:
             generation_parts.append(
                 "Artists the listener often plays at this moment (a hint, not a rule): " + ", ".join(habit_artists))
 
