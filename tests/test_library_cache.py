@@ -697,6 +697,31 @@ class TestSyncLibrary:
         assert keys == {"1", "2", "3"}
         assert library_cache.get_sync_state()["track_count"] == 3
 
+    def test_sync_leaves_out_tracks_plex_marked_deleted(
+        self, initialized_db, mock_plex_client, mock_track, reset_sync_state
+    ):
+        """A track whose file is gone (Plex deletedAt) is not cached, and drops out of the cache when it goes."""
+        import xml.etree.ElementTree as ET
+
+        assert library_cache.sync_library(mock_plex_client)["success"] is True
+        library_cache._sync_state["is_syncing"] = False
+
+        class OneGoneClient(PagedPlexMock):
+            def get_machine_identifier(self):
+                return "test-server-123"
+
+            def albums(self):
+                return {}
+
+            def all_tracks(self):
+                tracks = [mock_track(k, f"Song {k}", "Artist A", "Album X", 1000, "100") for k in ("1", "2", "3")]
+                tracks[1]._data = ET.fromstring('<Track ratingKey="2" deletedAt="1797000000"/>')
+                return tracks
+
+        assert library_cache.sync_library(OneGoneClient())["success"] is True
+        keys = {t["rating_key"] for t in library_cache.get_cached_tracks()}
+        assert keys == {"1", "3"}
+
 
 class TestReplaceLibrary:
     """Switching media servers replaces the cache, even while a sync is running."""

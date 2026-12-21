@@ -138,7 +138,7 @@ class JellyfinConfig(BaseModel):
 class LLMConfig(BaseModel):
     """LLM provider settings."""
 
-    provider: Literal["anthropic", "openai", "gemini", "ollama", "custom"]
+    provider: Literal["anthropic", "openai", "gemini", "mistral", "ollama", "custom"]
     api_key: str = ""  # The active provider's key; optional for local providers
     api_keys: dict[str, str] = {}  # Keys saved in Settings, by provider (not from env vars)
     model_analysis: str
@@ -262,7 +262,7 @@ class FilterPreviewRequest(BaseModel):
     artists: list[str] = []  # Only these artists
     exclude_artists: list[str] = []
     track_count: int = 25
-    max_tracks_to_ai: int = 500  # 0 = no limit
+    max_tracks_to_ai: int = 2000  # 0 = no limit (fork: was 500; bigger mood-ranked pools gave better playlists)
     min_rating: int = Field(0, ge=0, le=10)  # Plex 0-10 scale (half star = 1); 0 = any
     exclude_live: bool = True
     include_untagged: bool = False  # Also match tracks with no genre tag
@@ -304,7 +304,16 @@ class GenerateRequest(BaseModel):
     track_count: int = 25
     exclude_live: bool = True
     min_rating: int = Field(0, ge=0, le=10)  # Plex 0-10 scale (half star = 1); 0 = any
-    max_tracks_to_ai: int = 500  # 0 = no limit
+    max_tracks_to_ai: int = 2000  # 0 = no limit (fork: was 500; bigger mood-ranked pools gave better playlists)
+    seasonal: Literal["off", "subtle", "strong"] = "subtle"  # fork: how much the date counts (backend/seasons.py)
+    moment_weekday: int | None = Field(None, ge=0, le=6)  # fork: the day it is for, 0 = Monday (backend/dayparts.py)
+    moment_daypart: Literal["ochtend", "middag", "avond", "nacht"] | None = None  # fork: the part of that day
+    use_weather: bool = True  # fork: weather forecast for that moment (backend/weather.py)
+    moment_auto: bool = False  # fork: for the coming daypart at generation time (one rolling playlist)
+    moment_title: bool = True  # fork: with moment_auto, scheduled runs rename the playlist "<name> · Vrijdagavond"
+    # fork: energy over the playlist (backend/audio.py); auto = by daypart for moment playlists, else none
+    energy_arc: Literal["auto", "none", "build", "wind_down", "peak", "high", "steady"] = "auto"
+    discovery: bool = False  # fork: the weekly discovery mix, from a sound corner rarely played (backend/discovery.py)
 
     @model_validator(mode="after")
     def check_flow(self) -> "GenerateRequest":
@@ -378,6 +387,7 @@ class SavePlaylistResponse(BaseModel):
     error: str | None = None
     tracks_added: int | None = None
     tracks_skipped: int | None = None
+    roon: dict | None = None  # fork addition: result of the Roon M3U8 export, when on
 
 
 # =============================================================================
@@ -440,6 +450,7 @@ class UpdatePlaylistResponse(BaseModel):
     playlist_url: str | None = None
     warning: str | None = None
     error: str | None = None
+    roon: dict | None = None  # fork addition: result of the Roon M3U8 export, when on
 
 
 class PlayQueueRequest(BaseModel):
@@ -549,6 +560,10 @@ class HealthResponse(BaseModel):
     plex_connected: bool
     llm_configured: bool
     media_server: str = "plex"
+    roon: dict = {}  # fork addition: Roon M3U8 export status
+    sonic: dict = {}  # fork addition: Plex mood cache status
+    audio: dict = {}  # fork addition: audio analyzer features (backend/audio.py)
+    listening: dict = {}  # fork addition: ListenBrainz feedback (backend/listening.py)
 
 
 class ErrorResponse(BaseModel):
@@ -995,7 +1010,7 @@ class ScheduleCreateRequest(BaseModel):
 
     result_id: str
     playlist_id: str
-    frequency: Literal["daily", "weekly"]
+    frequency: Literal["daily", "weekly", "dayparts"]
     hour: int = Field(ge=0, le=23)  # Local to `timezone`
     weekday: int = Field(0, ge=0, le=6)  # 0 = Monday; weekly only
     timezone: str = "UTC"  # IANA name, e.g. "America/Denver"
@@ -1008,10 +1023,12 @@ class ScheduleUpdateRequest(BaseModel):
     """Pause, resume or retime a schedule. Omitted fields stay as they are."""
 
     enabled: bool | None = None
-    frequency: Literal["daily", "weekly"] | None = None
+    frequency: Literal["daily", "weekly", "dayparts"] | None = None
     hour: int | None = Field(None, ge=0, le=23)
     weekday: int | None = Field(None, ge=0, le=6)
     timezone: str | None = None
+    playlist_title: str | None = Field(None, min_length=1, max_length=200)  # fork: rename in Plex and Roon
+    request: dict | None = None  # fork: change prompt/filters/size/season (scheduler.EDITABLE_REQUEST_FIELDS)
 
     _check_timezone = field_validator("timezone")(_check_timezone)
 
@@ -1039,6 +1056,7 @@ class ScheduleInfo(BaseModel):
     total_cost: float = 0
     cost_per_run: float = 0  # The last run's, or the original generation's before the first run
     cost_per_month: float = 0
+    request: dict = {}  # fork: the generation parameters each run uses
 
 
 class ScheduleListResponse(BaseModel):

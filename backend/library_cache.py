@@ -326,6 +326,34 @@ def get_sync_state() -> dict[str, Any]:
         conn.close()
 
 
+def set_user_rating(rating_key: str, rating: int | None) -> None:
+    """Fork addition: keep the cache in step after rating a track from MediaSage."""
+    conn = ensure_db_initialized()
+    try:
+        conn.execute("UPDATE tracks SET user_rating = ? WHERE rating_key = ?", (rating, rating_key))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def user_ratings(keys: list[str]) -> dict[str, int]:
+    """Fork addition: user ratings (0-10) of these tracks; unrated ones are left out."""
+    out: dict[str, int] = {}
+    conn = ensure_db_initialized()
+    try:
+        for i in range(0, len(keys), 900):
+            chunk = keys[i : i + 900]
+            marks = ",".join("?" * len(chunk))
+            for row in conn.execute(
+                f"SELECT rating_key, user_rating FROM tracks WHERE user_rating IS NOT NULL AND rating_key IN ({marks})",
+                chunk,
+            ):
+                out[row[0]] = row[1]
+        return out
+    finally:
+        conn.close()
+
+
 def get_cached_tracks() -> list[dict[str, Any]]:
     """Get all tracks from cache.
 
@@ -601,6 +629,12 @@ def _track_genre_tags(raw: dict[str, Any]) -> list[str]:
     return [g.tag for g in raw.get("genres") or []]
 
 
+def _plex_deleted(track: Any) -> bool:
+    """Plex marks a track whose file has disappeared with deletedAt (until the trash is emptied)."""
+    data = vars(track).get("_data")
+    return bool(data is not None and data.attrib.get("deletedAt"))
+
+
 def _plex_track_row(
     album_metadata: dict[str, dict[str, Any]], artist_genres: dict[str, list[str]], track: Any
 ) -> tuple:
@@ -818,11 +852,19 @@ def sync_library(
             metadata = _PlexMetadata(media_client)
             logger.info("%s: reading tracks from Plex in pages of %d%s", label, media_client.SYNC_PAGE_SIZE,
                         f" ({expected} expected)" if expected else "")
+            skipped_deleted = 0
             for page in media_client.iter_raw_tracks(updated_since=since):
                 if _cancel_sync.is_set():
                     raise SyncCancelled
                 with _sync_lock:
                     _sync_state["phase"] = "processing"
+                # Plex keeps tracks whose file is gone (moved, deleted) until its trash is emptied, marked with
+                # deletedAt; picking one gives Roon a dead entry
+                gone = [str(vars(t).get("ratingKey")) for t in page if _plex_deleted(t)]
+                page = [t for t in page if not _plex_deleted(t)]
+                if gone:
+                    conn.executemany("DELETE FROM tracks WHERE rating_key = ?", [(k,) for k in gone])
+                    skipped_deleted += len(gone)
                 metadata.load_for(page)
                 to_row = partial(_plex_track_row, metadata.albums, metadata.artists)
                 conn.executemany(_INSERT_TRACK_SQL, [to_row(track) for track in page])
@@ -835,6 +877,8 @@ def sync_library(
                     on_progress(synced_count, expected or synced_count)
                 logger.info("%s: %d/%s tracks", label, synced_count, expected or "?")
                 del page
+            if skipped_deleted:
+                logger.info("%s: %d tracks left out, their files are gone (Plex trash)", label, skipped_deleted)
             total = synced_count
         else:
             with _sync_lock:
@@ -1481,3 +1525,13 @@ def delete_result(result_id: str) -> bool:
         return deleted
     finally:
         conn.close()
+
+
+def track_label(rating_key: str) -> str | None:
+    """Fork addition: "Artist - Title" of one cached track (for the logs)."""
+    conn = ensure_db_initialized()
+    try:
+        row = conn.execute("SELECT artist, title FROM tracks WHERE rating_key = ?", (str(rating_key),)).fetchone()
+    finally:
+        conn.close()
+    return f"{row[0]} - {row[1]}" if row else None

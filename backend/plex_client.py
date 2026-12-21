@@ -15,6 +15,7 @@ from plexapi.server import PlexServer
 from requests.exceptions import ConnectionError, Timeout
 from unidecode import unidecode
 
+from backend import roon_export
 from backend.media_client import BaseMediaClient
 from backend.models import PlexClientInfo, PlexPlaylistInfo, Track, normalize_server_url
 
@@ -339,6 +340,105 @@ class PlexClient(BaseMediaClient):
                     "genres": [g.attrib.get("tag") for g in el if g.tag == "Genre" and g.attrib.get("tag")],
                 }
         return out
+
+    # --- Fork addition: Plex moods and sonic analysis (ideas from MusicSeed) ---
+
+    def get_mood_tags(self) -> list[tuple[str, str]]:
+        """(tag id, mood name) for every track mood Plex knows in this library (Plex Pass sonic analysis)."""
+        if not self._server or not self._library:
+            raise RuntimeError(self._error or "Plex not connected")
+        data = self._server.query(f"/library/sections/{self._library.key}/mood?type=10")
+        return [(el.attrib["key"], el.attrib["title"]) for el in data if el.attrib.get("key") and el.attrib.get("title")]
+
+    def get_mood_track_keys(self, mood_id: str) -> list[str]:
+        """Rating keys of the tracks tagged with one mood (the track-level filter is exact, unlike list results)."""
+        if not self._server or not self._library:
+            raise RuntimeError(self._error or "Plex not connected")
+        data = self._server.query(f"/library/sections/{self._library.key}/all?type=10&mood={mood_id}")
+        return [el.attrib["ratingKey"] for el in data if el.attrib.get("ratingKey")]
+
+    def nearest(self, rating_key: str, limit: int = 500, max_distance: float = 1.0) -> list[tuple[str, float]]:
+        """Sonically nearest tracks as (rating key, distance), closest first. Empty when Plex has no analysis."""
+        if not self._server:
+            return []
+        try:
+            data = self._server.query(
+                f"/library/metadata/{rating_key}/nearest?limit={int(limit)}&maxDistance={max_distance}"
+            )
+        except NotFound:
+            return []
+        out = []
+        for el in data:
+            key, dist = el.attrib.get("ratingKey"), el.attrib.get("distance")
+            if key and dist is not None:
+                try:
+                    out.append((key, float(dist)))
+                except ValueError:
+                    continue
+        return out
+
+    def rename_playlist(self, playlist_id: str, title: str) -> None:
+        """Fork addition: give a playlist a new title (raises on failure)."""
+        if not self._server:
+            raise RuntimeError(self._error or "Plex not connected")
+        self._server.fetchItem(int(playlist_id)).editTitle(title)
+
+    def album_art(self, album_key: str, size: int = 300) -> bytes | None:
+        """Fork addition: an album's cover, scaled by Plex (None if it has none)."""
+        if not self._server:
+            return None
+        url = self._server.url(
+            f"/photo/:/transcode?width={size}&height={size}&minSize=1&upscale=1"
+            f"&url=/library/metadata/{album_key}/thumb", includeToken=True)
+        try:
+            r = self._server._session.get(url, timeout=20)
+            return r.content if r.ok and r.content else None
+        except Exception:
+            return None
+
+    def upload_playlist_poster(self, playlist_id: str, path: str) -> None:
+        """Fork addition: set a playlist's cover image."""
+        if not self._server:
+            raise RuntimeError(self._error or "Plex not connected")
+        self._server.fetchItem(int(playlist_id)).uploadPoster(filepath=path)
+
+    def rate_track(self, rating_key: str, rating: float | None) -> None:
+        """Fork addition: set a track's user rating (0-10; 10 is a heart in Plexamp), None clears it."""
+        if not self._server:
+            raise RuntimeError(self._error or "Plex not connected")
+        self._server.fetchItem(int(rating_key)).rate(rating)
+
+    def remove_from_playlist(self, playlist_id: str, rating_key: str) -> bool:
+        """Fork addition: take one track out of a playlist. False if it was not in it."""
+        if not self._server:
+            raise RuntimeError(self._error or "Plex not connected")
+        playlist = self._server.fetchItem(int(playlist_id))
+        items = [t for t in playlist.items() if str(t.ratingKey) == str(rating_key)]
+        if not items:
+            return False
+        playlist.removeItems(items)
+        self._mirror_to_roon(playlist, {})  # keep the Roon file in step
+        return True
+
+    def delete_playlist(self, playlist_id: str) -> bool:
+        """Fork addition: delete a playlist. False when it was already gone."""
+        if not self._server:
+            raise RuntimeError(self._error or "Plex not connected")
+        try:
+            self._server.fetchItem(int(playlist_id)).delete()
+        except NotFound:
+            return False
+        return True
+
+    def get_playlist_track_keys(self, playlist_id: str) -> list[str]:
+        """Rating keys currently in a playlist (empty if it is gone)."""
+        if not self._server:
+            return []
+        try:
+            data = self._server.query(f"/playlists/{playlist_id}/items")
+        except NotFound:
+            return []
+        return [el.attrib["ratingKey"] for el in data if el.attrib.get("ratingKey")]
 
     def get_library_stats(self) -> dict[str, Any]:
         """Get statistics about the music library.
@@ -713,16 +813,33 @@ class PlexClient(BaseMediaClient):
 
             playlist_url = self._build_playlist_url(playlist.ratingKey)
 
-            return {
+            result = {
                 "success": True,
                 "playlist_id": str(playlist.ratingKey),
                 "playlist_url": playlist_url,
                 "tracks_added": len(items),
                 "tracks_skipped": len(skipped_keys),
             }
+            self._mirror_to_roon(playlist, result)
+            return result
         except Exception as e:
             logger.exception("Failed to create playlist '%s'", name)
             return {"success": False, "error": str(e)}
+
+    SCRATCH_PLAYLIST = "MediaSage - Now Playing"
+
+    @classmethod
+    def _mirror_to_roon(cls, playlist: Any, result: dict[str, Any]) -> None:
+        """Also write the saved playlist to Roon's watched folder (fork addition; see roon_export.py)."""
+        if not roon_export.is_enabled() or getattr(playlist, "title", "") == cls.SCRATCH_PLAYLIST:
+            return
+        try:
+            playlist.reload()  # items() is cached on the object; we want the tracks as saved
+        except Exception as e:
+            logger.debug("Playlist reload before Roon export failed: %s", e)
+        export = roon_export.export_plex_playlist(playlist)
+        if export is not None:
+            result["roon"] = export
 
     _MOBILE_KEYWORDS = {"ios", "android", "iphone", "ipad", "ipod", "tvos"}
 
@@ -999,6 +1116,7 @@ class PlexClient(BaseMediaClient):
             }
             if warning:
                 result["warning"] = warning
+            self._mirror_to_roon(playlist, result)
             return result
         except Exception as e:
             logger.exception("Failed to update playlist '%s'", playlist_id)

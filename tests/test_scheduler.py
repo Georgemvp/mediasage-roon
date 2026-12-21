@@ -418,4 +418,4 @@ def test_generator_accepts_every_request_field():
     from backend.models import GenerateRequest
 
     params = GenerateRequest(**REQUEST, refinement_answers=["Upbeat"], refinement_questions=["Energy?"])
-    inspect.signature(generate_playlist_stream).bind(**params.model_dump(exclude={"seed_track"}))
+    inspect.signature(generate_playlist_stream).bind(**params.model_dump(exclude=scheduler._NOT_FOR_GENERATION))

@@ -119,3 +119,27 @@ gemini:
     context: 1_000_000
     input_cost: 0.25
     output_cost: 1.50
+
+# Mistral (fork addition). Prices from mistral.ai/pricing, Dec 2026; check them there if they matter to you.
+mistral:
+  mistral-5-flash:
+    label: Mistral 5 Flash
+    context: 1_000_000
+    input_cost: 0.21
+    output_cost: 0.60
+    effort: low
+  mistral-medium-latest:
+    label: Mistral Medium
+    context: 128_000
+    input_cost: 0.40
+    output_cost: 2.00
+  mistral-large-latest:
+    label: Mistral Large
+    context: 256_000
+    input_cost: 0.50
+    output_cost: 1.50
+  mistral-small-latest:
+    label: Mistral Small
+    context: 128_000
+    input_cost: 0.10
+    output_cost: 0.30

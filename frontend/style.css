@@ -3938,3 +3938,12 @@ body.no-scroll {
 .genre-grouping-error {
     color: var(--error);
 }
+
+/* Fork addition: musical journey on the seed step */
+.journey-section {
+    margin-top: 2rem;
+    padding-top: 1.5rem;
+    border-top: 1px solid var(--border, rgba(255, 255, 255, 0.1));
+}
+.journey-section h3 { margin-bottom: 0.25rem; }
+.journey-section #journey-end { margin: 1rem 0; }

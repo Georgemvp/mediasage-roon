@@ -97,7 +97,8 @@ const state = {
     excludedArtists: [],
     trackCount: 25,
     excludeLive: true,
-    maxTracksToAI: 500,  // 0 = no limit
+    seasonal: 'subtle',  // fork: how much the date counts
+    maxTracksToAI: 2000,  // 0 = no limit (fork: 2000 - a mood-ranked pool this size gave clearly better playlists)
     minRating: 0,  // Plex 0-10 scale: 0 = any, 1 = half a star ... 10 = five stars
 
     // Results
@@ -439,7 +440,7 @@ function generatePlaylistStream(request, onProgress, onComplete, onError) {
     resetTimeout();
 
     // Use fetch with streaming for SSE (EventSource doesn't support POST)
-    fetch('/api/generate/stream', {
+    fetch(request.end_key ? '/api/journey/stream' : '/api/generate/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(request),
@@ -2460,13 +2461,17 @@ function hideSuccess() {
     document.getElementById('success-toast').classList.add('hidden');
 }
 
-function showSuccessModal(name, trackCount, playlistUrl, playlistId = null) {
+function showSuccessModal(name, trackCount, playlistUrl, playlistId = null, roon = null) {
     offerSchedule('schedule-after-save-btn', playlistId, name);
     const modal = document.getElementById('success-modal');
     const summary = document.getElementById('success-modal-summary');
     const openBtn = document.getElementById('open-in-plex-btn');
 
     summary.textContent = `"${name}" with ${trackCount} track${trackCount !== 1 ? 's' : ''} has been added to your Plex library.`;
+    // Fork addition: the playlist is also written for Roon when ROON_PLAYLIST_DIR is set
+    if (roon) {
+        summary.textContent += roon.written ? ' It is in Roon too.' : ` Writing it for Roon failed: ${roon.error || 'unknown error'}.`;
+    }
 
     if (playlistUrl) {
         openBtn.href = playlistUrl;
@@ -2905,6 +2910,11 @@ function setupEventListeners() {
 
     // Continue to filters
     document.getElementById('continue-to-filters-btn').addEventListener('click', handleContinueToFilters);
+    document.getElementById('journey-search-btn').addEventListener('click', handleJourneySearch);
+    document.getElementById('journey-search-input').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') handleJourneySearch();
+    });
+    document.getElementById('journey-btn').addEventListener('click', handleGenerate);
 
     // Genre toggle all
     setupArtistFilter('include', 'includedArtists');
@@ -3249,6 +3259,7 @@ async function selectSeedTrack(ratingKey, tracks) {
     if (!track) return;
 
     state.seedTrack = track;
+    resetJourney();
     // Reset session costs for new flow
     state.sessionTokens = 0;
     state.sessionCost = 0;
@@ -3365,7 +3376,75 @@ async function handleContinueToFilters() {
     }
 }
 
+// --- Fork addition: musical journey (seed track -> destination track) ---
+
+function resetJourney() {
+    state.journeyEnd = null;
+    const results = document.getElementById('journey-results');
+    const end = document.getElementById('journey-end');
+    const btn = document.getElementById('journey-btn');
+    const input = document.getElementById('journey-search-input');
+    if (results) results.innerHTML = '';
+    if (end) { end.innerHTML = ''; end.hidden = true; }
+    if (btn) btn.hidden = true;
+    if (input) input.value = '';
+}
+
+async function handleJourneySearch() {
+    const query = document.getElementById('journey-search-input').value.trim();
+    if (!query) return;
+    const container = document.getElementById('journey-results');
+    try {
+        const tracks = (await searchTracks(query)).filter(t => t.rating_key !== state.seedTrack?.rating_key);
+        if (!tracks.length) {
+            container.innerHTML = '<p class="text-muted">No tracks found</p>';
+            return;
+        }
+        container.innerHTML = tracks.map(track => `
+            <div class="search-result-item" data-rating-key="${escapeHtml(track.rating_key)}" role="option" tabindex="0"
+                 aria-label="${escapeHtml(track.title)} by ${escapeHtml(track.artist)}">
+                ${trackArtHtml(track)}
+                <div class="track-info">
+                    <div class="track-title">${escapeHtml(track.title)}</div>
+                    <div class="track-artist">${escapeHtml(track.artist)} - ${escapeHtml(track.album)}</div>
+                </div>
+            </div>`).join('');
+        container.querySelectorAll('.search-result-item').forEach(item => {
+            const pick = () => selectJourneyEnd(tracks.find(t => t.rating_key === item.dataset.ratingKey));
+            item.addEventListener('click', pick);
+            item.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(); }
+            });
+        });
+    } catch (error) {
+        showError(error.message);
+    }
+}
+
+function selectJourneyEnd(track) {
+    if (!track) return;
+    state.journeyEnd = track;
+    document.getElementById('journey-results').innerHTML = '';
+    const end = document.getElementById('journey-end');
+    end.innerHTML = `
+        ${trackArtHtml(track)}
+        <div class="track-info">
+            <div class="track-title">To: ${escapeHtml(track.title)}</div>
+            <div class="track-artist">${escapeHtml(track.artist)} - ${escapeHtml(track.album)}</div>
+        </div>`;
+    end.hidden = false;
+    document.getElementById('journey-btn').hidden = false;
+}
+
 async function handleGenerate() {
+    if (state.mode !== 'prompt' && state.journeyEnd && state.seedTrack) {
+        return runGeneration({
+            start_key: state.seedTrack.rating_key,
+            end_key: state.journeyEnd.rating_key,
+            track_count: state.trackCount || 25,
+            exclude_live: state.excludeLive ?? true,
+        });
+    }
     // All selected = no filter (avoids excluding untagged tracks)
     const request = {
         ...genreFilter(state),
@@ -3376,6 +3455,7 @@ async function handleGenerate() {
         exclude_live: state.excludeLive,
         min_rating: state.minRating,
         max_tracks_to_ai: state.maxTracksToAI,
+        seasonal: state.seasonal,
     };
 
     if (state.mode === 'prompt') {
@@ -3400,6 +3480,10 @@ async function handleGenerate() {
         }
     }
 
+    return runGeneration(request);
+}
+
+function runGeneration(request) {
     showStepLoading(PLAYLIST_STEPS.map(s => ({ ...s })));
 
     generatePlaylistStream(
@@ -3506,7 +3590,7 @@ async function handleSavePlaylist() {
 
         if (response.success) {
             const trackCount = response.tracks_added || state.playlist.length;
-            showSuccessModal(name, trackCount, response.playlist_url, response.playlist_id);
+            showSuccessModal(name, trackCount, response.playlist_url, response.playlist_id, response.roon);
             // Invalidate playlist cache so newly created playlist shows in Update Existing picker
             state.plexPlaylists = [];
         } else {
@@ -6181,7 +6265,7 @@ function setupWizardEventListeners() {
             : document.getElementById('setup-ai-key')?.value.trim() || '';
 
         // Basic client-side validation
-        if (['gemini', 'anthropic', 'openai'].includes(provider) && !apiKey) {
+        if (['gemini', 'anthropic', 'openai', 'mistral'].includes(provider) && !apiKey) {
             setStepError('ai', 'API key is required');
             return;
         }
@@ -6353,3 +6437,8 @@ window.dismissPlayChoice = dismissPlayChoice;
 window.dismissPlaySuccess = dismissPlaySuccess;
 window.dismissUpdateSuccess = dismissUpdateSuccess;
 window.closeBottomSheet = closeBottomSheet;
+
+// Fork addition: time-of-year setting
+document.addEventListener('change', (e) => {
+    if (e.target && e.target.id === 'seasonal-select') state.seasonal = e.target.value;
+});

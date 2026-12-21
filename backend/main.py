@@ -8,8 +8,10 @@ from datetime import datetime, timezone
 import random
 import re
 import threading
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any, Literal
 from urllib.parse import quote
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
@@ -17,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse
 from starlette.responses import StreamingResponse
 import httpx
+from pydantic import BaseModel, Field
 
 from backend.config import (
     MODEL_DEFAULTS,
@@ -95,7 +98,10 @@ from backend.models import (
 )
 from backend.plex_client import PlexClient as PlexClientInstance, get_plex_client, init_plex_client
 from backend.jellyfin_client import JellyfinClient, get_jellyfin_client, init_jellyfin_client
-from backend import genre_groups, library_cache, scheduler
+from backend import (
+    audio, covers, dayparts, genre_groups, lb_recs, library_cache, listening, roon_control, roon_export, scheduler, seasons,
+    sonic, weather,
+)
 from backend.model_catalog import CATALOG_BY_ID, MODEL_CATALOG
 from backend.llm_client import (
     TOKENS_PER_ALBUM,
@@ -114,6 +120,10 @@ from backend.generator import generate_playlist_stream
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+# Fork addition: the log also goes to data/logs/mediasage.log, next to the run logs (backend/runlog.py)
+from backend import runlog  # noqa: E402
+
+runlog.setup_file_logging()
 
 
 @asynccontextmanager
@@ -149,6 +159,21 @@ async def lifespan(app: FastAPI):
     if genre_groups.update not in library_cache.after_sync:
         library_cache.after_sync.append(genre_groups.update)
     _update_genre_groups()
+
+    # Fork addition: Plex moods for mood-ranked candidates; refreshed after syncs at most ~daily
+    if sonic.sync_moods_if_due not in library_cache.after_sync:
+        library_cache.after_sync.append(sonic.sync_moods_if_due)
+    if library_cache.has_cached_tracks():
+        threading.Thread(target=sonic.sync_moods_if_due, name="mood-sync", daemon=True).start()
+
+    # Fork addition: audio analyzer features (tempo, key, energy, sound vectors) and ListenBrainz listens
+    for hook in (audio.import_if_due, listening.after_library_sync):
+        if hook not in library_cache.after_sync:
+            library_cache.after_sync.append(hook)
+    if library_cache.has_cached_tracks():
+        threading.Thread(target=audio.import_if_due, name="audio-import", daemon=True).start()
+        threading.Thread(target=listening.sync, name="listen-sync", daemon=True).start()
+    roon_control.start()
 
     # Re-sync after a schema migration, or when the cache holds another server's or music library's tracks
     # (e.g. MEDIA_SERVER or PLEX_MUSIC_LIBRARY changed). sync_library clears those tracks first.
@@ -333,7 +358,7 @@ def _build_config_response(config, media_client) -> ConfigResponse:
         llm_configured=_is_llm_configured(config),
         llm_api_key_set=bool(config.llm.api_key),
         api_key_providers=[
-            p for p in ("anthropic", "openai", "gemini", "custom") if provider_api_key(p, config.llm.api_keys)
+            p for p in ("anthropic", "openai", "gemini", "mistral", "custom") if provider_api_key(p, config.llm.api_keys)
         ],
         model_analysis=analysis_model,
         model_generation=generation_model,
@@ -375,7 +400,14 @@ async def health_check() -> HealthResponse:
         plex_connected=media_client.is_connected() if media_client else False,
         llm_configured=_is_llm_configured(config),
         media_server=config.media_server,
+        **await asyncio.to_thread(_subsystem_status),
     )
+
+
+def _subsystem_status() -> dict[str, Any]:
+    """These read SQLite; off the event loop so a long import can never make the whole server unreachable."""
+    return {"roon": roon_export.status(), "sonic": sonic.status(), "audio": audio.status(),
+            "listening": {**listening.status(), "recommendations": lb_recs.status()}}
 
 
 # =============================================================================
@@ -564,6 +596,7 @@ async def setup_validate_ai(request: ValidateAIRequest) -> ValidateAIResponse:
         "anthropic": "Anthropic (Claude)",
         "openai": "OpenAI (GPT)",
         "gemini": "Google (Gemini)",
+        "mistral": "Mistral",
         "ollama": "Ollama (Local)",
         "custom": "Custom (OpenAI-compatible)",
     }.get(provider, provider)
@@ -577,6 +610,12 @@ async def setup_validate_ai(request: ValidateAIRequest) -> ValidateAIResponse:
         elif provider == "openai":
             import openai
             client = openai.OpenAI(api_key=request.api_key)
+            await asyncio.to_thread(lambda: list(client.models.list()))
+
+        elif provider == "mistral":
+            import openai
+            from backend.llm_client import MISTRAL_BASE_URL
+            client = openai.OpenAI(api_key=request.api_key, base_url=MISTRAL_BASE_URL)
             await asyncio.to_thread(lambda: list(client.models.list()))
 
         elif provider == "anthropic":
@@ -738,7 +777,7 @@ async def update_configuration(request: UpdateConfigRequest) -> ConfigResponse:
 async def list_cloud_models() -> CloudModelsResponse:
     """List the cloud models offered in Settings, grouped by provider."""
     providers: dict[str, CloudProviderModels] = {}
-    for provider in ("anthropic", "openai", "gemini"):
+    for provider in ("anthropic", "openai", "gemini", "mistral"):
         models = [
             CloudModel(
                 id=m.id,
@@ -835,6 +874,317 @@ async def get_library_status() -> LibraryCacheStatusResponse:
         incremental_at=state["incremental_at"],
         interrupted=state["interrupted"],
     )
+
+
+@app.get("/api/seasons/now")
+async def season_now(mode: str = "subtle") -> dict:
+    """Fork addition: what the date and weather mean for playlists right now (and the text the AI gets)."""
+    day = seasons.today()
+    weather_text, weather_now = await asyncio.to_thread(weather.for_now)
+    return {**seasons.describe_nl(day), "prompt": seasons.context(day, mode), "weer": weather_now,
+            "weer_prompt": weather_text}
+
+
+class DaypartPlaylistRequest(BaseModel):
+    """Fork addition: one playlist that is refilled for every daypart."""
+
+    title: str = Field("Dagdeelmix", min_length=1, max_length=200)
+    taste: str = Field("", max_length=1000)  # e.g. "veel soul en jazz, geen hardrock"
+    track_count: int = Field(25, ge=5, le=100)
+    seasonal: Literal["off", "subtle", "strong"] = "subtle"
+    genres: list[str] = []
+    decades: list[str] = []
+    exclude_artists: list[str] = []
+    min_rating: int = Field(0, ge=0, le=10)
+    max_tracks_to_ai: int = Field(2000, ge=0)
+    timezone: str = "Europe/Amsterdam"
+
+
+@app.get("/api/dayparts")
+async def dayparts_overview() -> dict:
+    """Fork addition: the daypart now and next, the rolling playlist(s) and creation progress."""
+    from datetime import datetime as _dt
+
+    now_day, now_part = dayparts.at(_dt.now())
+    next_day, next_part = dayparts.coming()
+    rolling = await asyncio.to_thread(dayparts.rolling_schedules)
+    return {
+        "now": dayparts.label_nl(now_day, now_part), "coming": dayparts.label_nl(next_day, next_part),
+        "schedule_ids": [s["id"] for s in rolling], "create": dayparts.state(),
+    }
+
+
+@app.post("/api/dayparts/playlist", status_code=202)
+async def dayparts_playlist(request: DaypartPlaylistRequest) -> dict:
+    """Fork addition: create the rolling daypart playlist in the background (about a minute)."""
+    media_client = get_current_media_client()
+    if not media_client or not media_client.is_connected():
+        raise HTTPException(status_code=503, detail="Media server not connected")
+    if not get_llm_client():
+        raise HTTPException(status_code=400, detail="No AI provider is configured")
+    if not dayparts.create_rolling(request.model_dump()):
+        raise HTTPException(status_code=409, detail="The daypart playlist is being created already")
+    return dayparts.state()
+
+
+class DiscoveryPlaylistRequest(BaseModel):
+    """Fork addition: the weekly discovery mix (backend/discovery.py)."""
+
+    title: str = Field("Ontdekkingsmix", min_length=1, max_length=200)
+    prompt: str = Field("", max_length=1000)
+    track_count: int = Field(25, ge=5, le=100)
+    weekday: int = Field(4, ge=0, le=6)   # 0 = Monday
+    hour: int = Field(7, ge=0, le=23)
+    timezone: str = "Europe/Amsterdam"
+
+
+@app.post("/api/discovery/playlist", status_code=202)
+async def discovery_playlist(request: DiscoveryPlaylistRequest) -> dict:
+    """Fork addition: create the weekly discovery playlist in the background (about a minute)."""
+    from backend import discovery
+
+    media_client = get_current_media_client()
+    if not media_client or not media_client.is_connected():
+        raise HTTPException(status_code=503, detail="Media server not connected")
+    if not get_llm_client():
+        raise HTTPException(status_code=400, detail="No AI provider is configured")
+    if not discovery.create_weekly(request.model_dump()):
+        raise HTTPException(status_code=409, detail="The discovery playlist is being created already")
+    return discovery.state()
+
+
+@app.get("/api/discovery")
+async def discovery_status() -> dict:
+    from backend import discovery
+
+    return discovery.state()
+
+
+@app.post("/api/moods/sync")
+async def sync_moods() -> dict:
+    """Fork addition: re-read Plex moods now (normally ~daily after a library sync)."""
+    media_client = get_current_media_client()
+    if not media_client or not hasattr(media_client, "get_mood_tags") or not media_client.is_connected():
+        raise HTTPException(status_code=400, detail="Moods need a connected Plex server")
+    threading.Thread(target=sonic.sync_moods, args=(media_client,), name="mood-sync", daemon=True).start()
+    return {"started": True}
+
+
+@app.post("/api/audio/import")
+async def import_audio_features() -> dict:
+    """Fork addition: match the audio analyzer file to the library again (after replacing the file)."""
+    threading.Thread(target=audio.import_now, name="audio-import", daemon=True).start()
+    return {"started": True}
+
+
+_listening_cache: dict[str, Any] = {}
+
+
+def _listening_overview() -> dict[str, Any]:
+    """Per scheduled playlist: how its current tracks were listened to, and how the previous run went."""
+    listening.sync()
+    media_client = get_current_media_client()
+    previous = listening.previous_reports()
+    playlists = {}
+    for schedule in scheduler.list_schedules():
+        current = None
+        if media_client and hasattr(media_client, "get_playlist_track_keys"):
+            try:
+                keys = media_client.get_playlist_track_keys(schedule["playlist_id"])
+                report = listening.playlist_report(keys, schedule.get("last_run_at") or schedule.get("created_at"))
+                current = {k: v for k, v in report.items() if not k.endswith("_keys")}
+                feats = audio.features_for(keys)
+                current["energy"] = [round(feats[k]["energy"], 2) if k in feats and feats[k].get("energy") is not None
+                                     else None for k in keys]
+            except Exception as e:
+                logger.warning("Listening report for %s failed: %s", schedule["playlist_title"], e)
+        playlists[schedule["id"]] = {"current": current, "previous": previous.get(schedule["id"])}
+    return {"status": listening.status(), "playlists": playlists}
+
+
+class FeedbackRequest(BaseModel):
+    rating_key: str
+    vote: Literal["down", "up", "clear"]
+    schedule_id: str | None = None  # down: never again in this schedule's playlist (empty: in none)
+    remove_now: bool = True          # down: also take it out of the playlist right away
+
+
+@app.post("/api/feedback")
+async def track_feedback(request: FeedbackRequest) -> dict:
+    """Fork addition: thumbs up (Plex heart, weighs in as a favourite) or down (stays out; removed now)."""
+    media_client = get_current_media_client()
+    schedule = scheduler.get_schedule(request.schedule_id) if request.schedule_id else None
+    if request.schedule_id and not schedule:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    result: dict[str, Any] = {"vote": request.vote}
+    if request.vote == "down":
+        listening.ban(request.rating_key, request.schedule_id or "*")
+        if request.remove_now and schedule and media_client and hasattr(media_client, "remove_from_playlist"):
+            result["removed"] = await asyncio.to_thread(
+                media_client.remove_from_playlist, schedule["playlist_id"], request.rating_key)
+    elif request.vote == "up":
+        listening.unban(request.rating_key, request.schedule_id or "*")
+        if not media_client or not hasattr(media_client, "rate_track"):
+            raise HTTPException(status_code=400, detail="Rating needs Plex")
+        await asyncio.to_thread(media_client.rate_track, request.rating_key, 10)
+        library_cache.set_user_rating(request.rating_key, 10)
+    else:
+        listening.unban(request.rating_key, request.schedule_id or "*")
+        if media_client and hasattr(media_client, "rate_track"):
+            await asyncio.to_thread(media_client.rate_track, request.rating_key, None)
+            library_cache.set_user_rating(request.rating_key, None)
+    _listening_cache.clear()
+    runlog.write("votes", {"rating_key": request.rating_key, "vote": request.vote, "schedule_id": request.schedule_id,
+                           "schedule": schedule["playlist_title"] if schedule else None,
+                           "track": _track_label(request.rating_key), **result})
+    return result
+
+
+def _track_label(rating_key: str) -> str | None:
+    try:
+        return library_cache.track_label(rating_key)
+    except Exception:
+        return None
+
+
+@app.get("/api/logs/{kind}")
+async def run_logs(kind: str, limit: int = Query(50, ge=1, le=1000), schedule_id: str | None = None,
+                   run_id: str | None = None) -> dict:
+    """Fork addition: the run logs, newest first (runs, refreshes, feedback, votes, roon)."""
+    if kind not in {"runs", "refreshes", "feedback", "votes", "roon"}:
+        raise HTTPException(status_code=404, detail="Unknown log")
+    return {"records": runlog.read(kind, limit, schedule_id=schedule_id, run_id=run_id)}
+
+
+@app.get("/api/schedules/{schedule_id}/history")
+async def schedule_history(schedule_id: str) -> dict:
+    """Fork addition: the last runs of a schedule (moment, cost, duration, how they were listened to)."""
+    if not scheduler.get_schedule(schedule_id):
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    return {"runs": scheduler.history(schedule_id)}
+
+
+@app.get("/api/schedules/{schedule_id}/tracks")
+async def schedule_tracks(schedule_id: str) -> dict:
+    """Fork addition: the playlist's current tracks with why the AI picked them, tempo/key/energy, whether
+    they were heard or skipped, and votes."""
+    schedule = scheduler.get_schedule(schedule_id)
+    if not schedule:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    media_client = get_current_media_client()
+    if not media_client or not hasattr(media_client, "get_playlist_track_keys"):
+        raise HTTPException(status_code=503, detail="Media server not connected")
+    keys = await asyncio.to_thread(media_client.get_playlist_track_keys, schedule["playlist_id"])
+    report = listening.playlist_report(keys, schedule.get("last_run_at") or schedule.get("created_at"))
+    heard, skipped = set(report["heard_keys"]), set(report["skipped_keys"])
+    feats = audio.features_for(keys)
+    reasons = scheduler.latest_reasons(schedule_id)
+    banned = set(listening.banned(schedule_id))
+    ratings = library_cache.user_ratings(keys)
+    tracks = []
+    for key in keys:
+        f = feats.get(key) or {}
+        tracks.append({
+            "rating_key": key, "reason": reasons.get(key, ""),
+            "bpm": round(f["bpm"]) if f.get("bpm") and (f.get("bpm_conf") or 0) >= audio.BPM_CONFIDENT else None,
+            "camelot": f.get("camelot") if audio.key_sure(f) else None,
+            "energy": round(f["energy"], 2) if f.get("energy") is not None else None,
+            "heard": key in heard, "skipped": key in skipped, "banned": key in banned,
+            "favourite": (ratings.get(key) or 0) >= 8,
+        })
+    arc = (schedule["request"] or {}).get("energy_arc", "auto")
+    last = runlog.read("runs", 1, schedule_id=schedule_id)
+    if last:  # the arc that was actually used (auto resolves per daypart)
+        arc = next((st.get("arc") for st in last[0].get("stages", []) if st.get("stage") == "flow"), arc) or "none"
+    return {"tracks": tracks, "arc": arc}
+
+
+@app.get("/api/listening/week")
+async def listening_week(days: int = Query(7, ge=1, le=31)) -> dict:
+    """Fork addition: how the generated playlists were listened to lately (for a weekly summary)."""
+    def build() -> dict:
+        listening.sync()
+        schedules = scheduler.list_schedules()
+        runs = {s["id"]: scheduler.history(s["id"], limit=40) for s in schedules}
+        keys = {s["id"]: scheduler.recent_run_keys(s["id"], 40) for s in schedules}
+        summary = listening.week_summary(schedules, runs, keys, days)
+        # Fork addition: the clearest thing the run logs show (backend/run_insights.py), if there is one yet
+        from backend import run_insights
+
+        found = run_insights.analyse(runlog.log_dir(), 30)["findings"]
+        summary["finding"] = run_insights.finding_text(found[0]) if found else None
+        return summary
+    return await asyncio.to_thread(build)
+
+
+@app.get("/api/insights")
+async def run_insights_endpoint(days: int = Query(30, ge=1, le=365)) -> dict:
+    """Fork addition: what the run logs say (skip rates with their n, clear differences, slow stages)."""
+    from backend import run_insights
+
+    return await asyncio.to_thread(run_insights.analyse, runlog.log_dir(), days)
+
+
+@app.post("/api/schedules/{schedule_id}/cover")
+async def schedule_cover(schedule_id: str) -> dict:
+    """Fork addition: make the playlist's cover again from its current tracks."""
+    schedule = scheduler.get_schedule(schedule_id)
+    if not schedule:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    media_client = get_current_media_client()
+    keys = await asyncio.to_thread(media_client.get_playlist_track_keys, schedule["playlist_id"])
+    title = schedule["playlist_title"]
+    base = scheduler._MOMENT_SUFFIX.sub("", title).strip()
+    label = title[len(base):].strip(" ·") if title != base else ""
+    done = await asyncio.to_thread(covers.update, media_client, schedule["playlist_id"], keys,
+                                   label or base, base if label else "")
+    return {"updated": done}
+
+
+class RoonPlayRequest(BaseModel):
+    zone_id: str
+    schedule_id: str | None = None
+    title: str | None = None
+    shuffle: bool = False
+
+
+@app.get("/api/roon")
+async def roon_state() -> dict:
+    """Fork addition: Roon connection (as extension) and its zones."""
+    return roon_control.status()
+
+
+@app.post("/api/roon/play")
+async def roon_play(request: RoonPlayRequest) -> dict:
+    """Fork addition: play a generated playlist on a Roon zone."""
+    title = request.title
+    if request.schedule_id:
+        schedule = scheduler.get_schedule(request.schedule_id)
+        if not schedule:
+            raise HTTPException(status_code=404, detail="Schedule not found")
+        title = schedule["playlist_title"]
+    if not title:
+        raise HTTPException(status_code=400, detail="Name a schedule or a playlist title")
+    try:
+        await asyncio.to_thread(roon_control.play_playlist, request.zone_id, title, request.shuffle)
+    except RuntimeError as e:
+        runlog.write("roon", {"zone_id": request.zone_id, "title": title, "shuffle": request.shuffle, "ok": False,
+                              "error": str(e)})
+        raise HTTPException(status_code=409, detail=str(e))
+    runlog.write("roon", {"zone_id": request.zone_id, "title": title, "shuffle": request.shuffle, "ok": True})
+    return {"playing": title}
+
+
+@app.get("/api/listening")
+async def listening_overview(fresh: bool = Query(False)) -> dict:
+    """Fork addition: ListenBrainz feedback per scheduled playlist (cached for 5 minutes)."""
+    if not listening.enabled():
+        return {"status": listening.status(), "playlists": {}}
+    cached = _listening_cache.get("data")
+    if fresh or not cached or time.time() - _listening_cache.get("at", 0) > 300:
+        cached = await asyncio.to_thread(_listening_overview)
+        _listening_cache.update(data=cached, at=time.time())
+    return cached
 
 
 @app.post("/api/library/sync", response_model=SyncTriggerResponse)
@@ -1060,6 +1410,30 @@ async def preview_filters(request: FilterPreviewRequest) -> FilterPreviewRespons
 # =============================================================================
 
 
+class JourneyRequest(BaseModel):
+    """Fork addition: a musical journey from one track to another (backend/journey.py)."""
+    start_key: str
+    end_key: str
+    track_count: int = Field(25, ge=5, le=100)
+    exclude_live: bool = True
+
+
+@app.post("/api/journey/stream")
+async def journey_sse(request: JourneyRequest) -> StreamingResponse:
+    """Fork addition: a playlist that travels through the sound space from one track to another."""
+    from backend import journey
+
+    if request.start_key == request.end_key:
+        raise HTTPException(status_code=400, detail="Pick two different tracks")
+    if not library_cache.has_cached_tracks():
+        raise HTTPException(status_code=503, detail="The library cache is empty; sync the library first")
+    return StreamingResponse(
+        journey.journey_stream(request.start_key, request.end_key, request.track_count, request.exclude_live),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+    )
+
+
 @app.post("/api/generate/stream")
 async def generate_playlist_sse(request: GenerateRequest) -> StreamingResponse:
     """Generate a playlist with streaming progress updates."""
@@ -1099,6 +1473,12 @@ async def generate_playlist_sse(request: GenerateRequest) -> StreamingResponse:
             max_tracks_to_ai=request.max_tracks_to_ai,
             artists=request.artists,
             exclude_artists=request.exclude_artists,
+            seasonal=request.seasonal,
+            moment_weekday=request.moment_weekday,
+            moment_daypart=request.moment_daypart,
+            use_weather=request.use_weather,
+            moment_auto=request.moment_auto,
+            energy_arc=request.energy_arc,
         )
 
     return StreamingResponse(
@@ -2003,7 +2383,21 @@ async def create_schedule(request: ScheduleCreateRequest) -> ScheduleInfo:
 
 @app.patch("/api/schedules/{schedule_id}", response_model=ScheduleInfo)
 async def update_schedule(schedule_id: str, request: ScheduleUpdateRequest) -> ScheduleInfo:
-    """Pause or resume a schedule, or change when it runs."""
+    """Pause or resume a schedule, or change when it runs. Fork: also rename it or change what it generates."""
+    try:
+        if request.request:
+            if not await asyncio.to_thread(scheduler.update_request, schedule_id, request.request):
+                raise HTTPException(status_code=404, detail="Schedule not found")
+        if request.playlist_title:
+            if not await asyncio.to_thread(scheduler.rename, schedule_id, request.playlist_title):
+                raise HTTPException(status_code=404, detail="Schedule not found")
+    except HTTPException:
+        raise
+    except (ValueError, scheduler.ScheduleError) as e:
+        raise HTTPException(status_code=400, detail=str(e)[:300])
+    except Exception as e:
+        logger.exception("Updating schedule %s failed", schedule_id)
+        raise HTTPException(status_code=502, detail=f"Media server: {e}"[:300])
     schedule = await asyncio.to_thread(
         lambda: scheduler.update_schedule(
             schedule_id,
@@ -2020,8 +2414,14 @@ async def update_schedule(schedule_id: str, request: ScheduleUpdateRequest) -> S
 
 
 @app.delete("/api/schedules/{schedule_id}", status_code=204)
-async def delete_schedule(schedule_id: str):
-    """Stop refreshing a playlist. The playlist itself is left as it is."""
+async def delete_schedule(schedule_id: str, delete_playlist: bool = Query(False)):
+    """Stop refreshing a playlist. The playlist itself is left as it is, unless delete_playlist (fork)."""
+    schedule = await asyncio.to_thread(scheduler.get_schedule, schedule_id)
+    if schedule and delete_playlist:
+        try:
+            await asyncio.to_thread(scheduler.delete_playlist_everywhere, schedule)
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Deleting the playlist failed: {e}"[:300])
     if not await asyncio.to_thread(scheduler.delete_schedule, schedule_id):
         raise HTTPException(status_code=404, detail="Schedule not found")
     return Response(status_code=204)

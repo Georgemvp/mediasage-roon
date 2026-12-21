@@ -6,6 +6,17 @@ from unittest.mock import MagicMock
 from backend.models import Track, Dimension
 
 
+@pytest.fixture(autouse=True)
+def _no_fork_env(monkeypatch, tmp_path):
+    """The fork's MISTRAL_API_KEY and ROON_* variables must not leak from the developer's shell."""
+    for var in ("MISTRAL_API_KEY", "ROON_PLAYLIST_DIR", "ROON_PATH_FROM", "ROON_PATH_TO"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("WEATHER", "off")  # no network in tests
+    monkeypatch.delenv("LISTENBRAINZ_USER", raising=False)
+    monkeypatch.setenv("AUDIO_FEATURES_DB", "/nonexistent/analyzer-features.db")
+    monkeypatch.setenv("LOG_DIR", str(tmp_path / "logs"))  # run logs (backend/runlog.py) stay out of data/
+
+
 @pytest.fixture
 def mock_plex_tracks() -> list[Track]:
     """Sample library tracks for testing filter/match logic."""

@@ -4,6 +4,82 @@
 [![GHCR](https://img.shields.io/badge/ghcr-ecwilsonaz%2Fmediasage-blue)](https://github.com/ecwilsonaz/mediasage/pkgs/container/mediasage)
 [![Python 3.14+](https://img.shields.io/badge/python-3.14+-blue.svg)](https://www.python.org/downloads/)
 
+> **This is a fork** ([Georgemvp/mediasage-roon](https://github.com/Georgemvp/mediasage-roon)) of
+> [ecwilsonaz/mediasage](https://github.com/ecwilsonaz/mediasage) that adds:
+> - **Roon**: every playlist saved to (or refreshed in) Plex is also written as an M3U8 into a Roon
+>   watched folder (`ROON_PLAYLIST_DIR`), so scheduled playlists show up in Roon too. See
+>   `backend/roon_export.py`.
+> - **Mistral** as a first-class AI provider (`MISTRAL_API_KEY`).
+> - Prompt analysis without genre groups offers the 30 *most used* genres instead of the first 30
+>   alphabetically, and generated playlists no longer play the same artist twice in a row.
+>
+> **Sonic-aware generation** (ideas from [MusicSeed](https://musicseed.org/), Plex Pass sonic analysis,
+> `backend/sonic.py`): the per-track Plex moods are cached (refreshed about daily, or
+> `POST /api/moods/sync`); the AI first maps a request to the library's own mood tags and the candidate
+> pool is ranked by them (25% random for discovery) instead of sampled blindly; the AI sees each
+> candidate's moods; a seed track's sonic neighbours (`/nearest`) are favoured; scheduled refreshes skip
+> the tracks of the previous run; and the final list is ordered so neighbouring tracks sound alike.
+> Without Plex moods everything falls back to upstream behaviour.
+>
+> **Time of year** (`backend/seasons.py`): each generation, and each scheduled refresh on the day it runs,
+> tells the AI the date, the (meteorological) season and nearby occasions on the Dutch calendar
+> (Sinterklaas, Christmas, New Year's Eve, January, carnival, Easter, King's Day, ...). `seasonal`:
+> `off`, `subtle` (default; a few seasonal tracks at most) or `strong` (holiday tracks welcome); the
+> latter two also add library tracks named after the occasion to the candidate pool.
+>
+> **Schedules** can be renamed (Plex + Roon file), have their prompt/filters/size/season changed
+> (`PATCH /api/schedules/{id}` with `playlist_title` / `request`), and be deleted together with the
+> playlist (`DELETE ...?delete_playlist=true`). `GET /api/seasons/now` shows what the date means today.
+>
+> **Dayparts and weather** (`backend/dayparts.py`, `backend/weather.py`): a request can be *for* a moment
+> (`moment_weekday` + `moment_daypart` ochtend/middag/avond/nacht, or `moment_auto` for the coming daypart);
+> the AI hears what that moment is like (Friday evening: the weekend starts; Sunday afternoon: mellow...) and
+> the Open-Meteo forecast for it (no key; `WEATHER_LAT`/`WEATHER_LON`, default De Bilt; `WEATHER=off`).
+> `POST /api/dayparts/playlist` creates ONE playlist ("Dagdeelmix") with the schedule frequency `dayparts`:
+> it is refilled an hour before every daypart (05, 11, 17, 23 o'clock), so Roon shows a single playlist that
+> always fits the moment. `GET /api/dayparts` shows the current and coming daypart.
+>
+> **Audio analysis** (`backend/audio.py`): `tools/export_analyzer_features.py` turns a RoonSage Analyzer
+> database into `data/analyzer-features.db` (`AUDIO_FEATURES_DB`), matched to the library by artist + title
+> after every sync. It adds tempo, Camelot key, energy, valence and a CLAP sound vector per track: candidates
+> are described to the AI ("118 bpm, high energy, bright"), tracks that *sound* like the mood matches join the
+> pool, the analyzer's descriptive tags (Dreamy, Driving...) join the mood vocabulary, and the final order
+> avoids tempo jumps and key clashes and follows an energy arc (`energy_arc`: auto = by daypart, build, peak,
+> high, steady, wind_down, none). `POST /api/audio/import` re-reads the file.
+>
+> **Listening feedback** (`backend/listening.py`, `LISTENBRAINZ_USER`): listens scrobbled to ListenBrainz
+> show which tracks of a generated playlist were heard and which were skipped (passed over while it played in
+> order, or cut off before half way). Often skipped tracks stay out, played ones get a small bonus, tracks
+> played in the last 3 days wait, and the artists usually played at a weekday + daypart are a hint for that
+> moment. Refreshes also stay away from the last few runs (8 for a daypart mix). `GET /api/listening`.
+>
+> **Insight and control**: each run is kept with its moment, cost, duration, the AI's reason per track and how
+> it was listened to (`GET /api/schedules/{id}/history`, `/tracks`); `POST /api/feedback` gives a thumbs up
+> (Plex rating 10) or down (never again in that playlist, removed now); `GET /api/listening/week` summarises the
+> week. Refreshed playlists get a cover from their own album art with the moment on it (`backend/covers.py`).
+> `PLAYLIST_LANGUAGE` (e.g. `Dutch`) fixes the language of titles, narratives and reasons. With Roon,
+> MediaSage registers as an extension (enable once in Roon: Settings -> Extensions; `ROON_CORE_HOST`,
+> `ROON_CORE_PORT`, `ROON_CONTROL=off`) and `POST /api/roon/play` starts a playlist on a zone.
+>
+> **Accurate analysis** (measured on this library): the analyzer's "energy" was the RMS level (r = 0.98 with
+> loudness) and its keys often swapped major and minor. Now `tools/verify_analysis.py` measures every Plex track
+> again with Essentia (tempo + confidence, key + strength, loudness-independent energy cues; on the host, resumable,
+> folder by folder, nightly for new files via MacStatus), and `backend/audio.py` reconciles: a tempo counts when two
+> of analyzer/Essentia/Deezer agree or one is sure; a key only when Essentia is sure; energy is a model on the CLAP
+> vectors trained on Plex moods (cross-validated AUC 0.92), with Essentia cues or arousal for tracks without a
+> vector. Quality figures are in `/api/health` (`audio.quality`). Roon plays are watched live
+> (`backend/roon_plays.py`) for exact skips; ListenBrainz listens also match by MusicBrainz id, and an unmatched
+> listen in a gap makes a skip "uncertain" instead of counting it. `GET /api/insights` (and
+> `tools/analyse_runs.py`) report skip rates with their n and only differences that hold up (|z| >= 2).
+>
+> **Run logs** (`backend/runlog.py`, in `data/logs/` or `LOG_DIR`): every generation writes one JSON line to
+> `runs.jsonl` with its request, moment, weather, energy arc, each stage with timings (pool and moods, listening
+> feedback, LLM tokens, matched and unmatched picks, transition quality) and the tracks with reason, tempo, key
+> and energy. `refreshes.jsonl` has one line per scheduled refresh, `feedback.jsonl` the listening report of the
+> run it replaces (same `run_id`), `votes.jsonl` and `roon.jsonl` the thumbs and plays; the ordinary log goes to
+> `mediasage.log`. `GET /api/logs/{kind}` reads them; `python3 tools/analyse_runs.py` sums them up (skip rate
+> by position, energy, tempo, arc and moment; slow stages; unmatched AI picks) to see what to tune next.
+
 **AI-powered playlists and album recommendations for Plex and Jellyfin—using only music you actually own.**
 
 MediaSage is a self-hosted web app that creates playlists and recommends albums by combining LLM intelligence with your Plex or Jellyfin music library. Every suggestion is guaranteed playable because it only considers music you have.
@@ -355,6 +431,7 @@ Environment variables are optional, for scripted or automated installs. A variab
 | `JELLYFIN_TOKEN` | Jellyfin API key |
 | `JELLYFIN_MUSIC_LIBRARY` | Jellyfin library name if not "Music" |
 | `GEMINI_API_KEY` | Google Gemini API key |
+| `MISTRAL_API_KEY` | Mistral API key |
 | `ANTHROPIC_API_KEY` | Anthropic API key |
 | `OPENAI_API_KEY` | OpenAI API key |
 | `LLM_PROVIDER` | Force provider: `gemini`, `anthropic`, `openai`, `ollama`, `custom` |
@@ -369,6 +446,9 @@ Environment variables are optional, for scripted or automated installs. A variab
 | `OLLAMA_URL` | Ollama server URL (default: `http://localhost:11434`) |
 | `OLLAMA_CONTEXT_WINDOW` | Override detected context window for Ollama (default: 32768) |
 | `CUSTOM_LLM_URL` | Custom OpenAI-compatible API base URL |
+| `ROON_PLAYLIST_DIR` | Also write every saved playlist as an M3U8 into this folder (inside a Roon watched folder). Mount it at the same path as on the Plex host |
+| `ROON_PATH_FROM` | Optional: path prefix as Plex reports it, rewritten to `ROON_PATH_TO` in the M3U8 |
+| `ROON_PATH_TO` | Optional: the same folder as seen from the Roon playlist folder's host |
 | `CUSTOM_LLM_API_KEY` | API key for custom provider (if required) |
 | `CUSTOM_LLM_MODEL` | Model name for the custom provider, used for analysis and generation |
 | `CUSTOM_CONTEXT_WINDOW` | Context window size for custom provider (default: 32768) |

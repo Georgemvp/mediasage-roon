@@ -2,16 +2,18 @@
 
 import json
 import logging
+import os
 import random
+import re
 import time
 from collections.abc import Generator
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from backend.llm_client import get_llm_client
 from backend.models import GenerateResponse, Track
 from backend.plex_client import PlexQueryError
 from backend.config import get_current_media_client
-from backend import library_cache
+from backend import audio, dayparts, lb_recs, library_cache, listening, runlog, seasons, sonic, variety, weather
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +72,8 @@ def generate_narrative(
         narrative_prompt = f"User's request: {user_request}\n\nSelected tracks:\n{tracks_with_reasons}"
     else:
         narrative_prompt = f"Selected tracks:\n{tracks_with_reasons}"
+    if playlist_language():
+        narrative_prompt += f"\n\nWrite the title and the narrative in {playlist_language()}."
 
     date_suffix = datetime.now().strftime("%b %Y")
 
@@ -114,6 +118,7 @@ def _cached_track_to_model(cached: dict) -> Track:
         year=cached.get("year"),
         genres=cached.get("genres") or [],
         art_url=f"/api/art/{cached['rating_key']}",
+        user_rating=cached.get("user_rating"),
     )
 
 
@@ -179,6 +184,12 @@ def _get_tracks_from_cache_or_plex(
     return tracks
 
 
+HABIT_BONUS = 0.4    # artists you often play at this moment (was 0.75: the same ones came back every daypart)
+TASTE_MIN = 8        # tracks played to the end before their sound counts as taste
+TASTE_BONUS = 0.4    # at most; the mood match (1 per mood, model bonus) stays leading
+RECENT_HOURS = 36   # tracks any playlist got this recently are left out of the next ones
+
+
 def generate_playlist_stream(
     prompt: str | None = None,
     seed_track: Track | None = None,
@@ -196,14 +207,42 @@ def generate_playlist_stream(
     exclude_artists: list[str] | None = None,
     include_untagged: bool = False,
     save_to_history: bool = True,
+    avoid_keys: list[str] | None = None,
+    seasonal: str = "subtle",
+    today=None,
+    moment_weekday: int | None = None,
+    moment_daypart: str | None = None,
+    use_weather: bool = True,
+    moment_auto: bool = False,
+    now=None,
+    energy_arc: str = "auto",
+    discovery: bool = False,
+    log_context: dict | None = None,
 ) -> Generator[str, None, None]:
     """Generate a playlist with streaming progress updates.
 
     Yields SSE-formatted events with progress updates and final result.
-    Scheduled refreshes pass save_to_history=False.
+    Scheduled refreshes pass save_to_history=False, and the tracks of the previous run as avoid_keys.
     """
     def emit(event: str, data: dict) -> str:
         return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+    # Fork addition: every run is logged in full (data/logs/runs.jsonl) so the playlists can be tuned over time
+    trace = runlog.Trace(
+        **(log_context or {"source": "ui"}),
+        request={
+            "prompt": prompt, "seed": seed_track.rating_key if seed_track else None,
+            "genres": genres or [], "decades": decades or [], "artists": artists or [],
+            "exclude_artists": exclude_artists or [], "track_count": track_count, "min_rating": min_rating,
+            "max_tracks_to_ai": max_tracks_to_ai, "seasonal": seasonal, "use_weather": use_weather,
+            "moment_weekday": moment_weekday, "moment_daypart": moment_daypart, "moment_auto": moment_auto,
+            "energy_arc": energy_arc, "avoid": len(avoid_keys or []), "discovery": discovery,
+        },
+    )
+
+    def fail(message: str, exc: BaseException | None = None) -> str:
+        trace.finish("error", error=message, exc=exc)
+        return emit("error", {"message": message})
 
     try:
         logger.info("Starting playlist generation (streaming)")
@@ -211,10 +250,10 @@ def generate_playlist_stream(
         media_client = get_current_media_client()
 
         if not llm_client:
-            yield emit("error", {"message": "LLM client not initialized"})
+            yield fail("LLM client not initialized")
             return
         if not media_client:
-            yield emit("error", {"message": "Media server not connected"})
+            yield fail("Media server not connected")
             return
 
         has_filters = genres or include_untagged or decades or min_rating > 0 or artists or exclude_artists
@@ -230,26 +269,188 @@ def generate_playlist_stream(
 
         logger.info("Fetching tracks: genres=%s, decades=%s, min_rating=%s, using_cache=%s",
                     genres, decades, min_rating, using_cache)
+        # Fork addition: the date (season, holidays) colours the choice; see backend/seasons.py
+        if moment_auto and moment_weekday is None:
+            moment_weekday, moment_daypart = dayparts.coming(now)
+        day = dayparts.target_day(today or seasons.today(), moment_weekday)
+        season_text = seasons.context(day, seasonal)
+        # Fork addition: the moment it is for (Friday evening...) and the weather expected then
+        moment_text = dayparts.context(moment_weekday, moment_daypart)
+        weather_text, weather_now = "", None
+        if use_weather:
+            try:
+                if moment_text:
+                    start, end, en = dayparts.DAYPARTS[moment_daypart]
+                    # The night after a day falls on the next calendar date
+                    weather_day = day + timedelta(days=1) if start == 0 else day
+                    weather_text, weather_now = weather.for_moment(
+                        weather_day, start, end, f"{dayparts.DAY_EN[moment_weekday]} {en}")
+                elif not today:
+                    weather_text, weather_now = weather.for_now()
+            except Exception as e:
+                logger.warning("Weather context failed: %s", e)
+        if weather_now:
+            yield emit("progress", {"step": "fetching",
+                                    "message": f"Weather: {weather_now['en']}, {weather_now['temp']}°C"})
+
+        # Fork addition: rank the pool by Plex moods / sonic neighbours instead of sampling it blindly
+        mood_calls: list = []
+        wanted_moods: list[str] = []
+        track_moods: dict[str, list[str]] = {}
+        track_feats: dict[str, dict] = {}
+        habit_artists: list[str] = []
+        discovery_text = ""
+        lb_picked: set[str] = set()   # tracks that got a ListenBrainz recommendation bonus
+        scores: dict[str, float] = {}
+        arc = audio.arc_for(energy_arc, moment_daypart)
+        use_sonic = using_cache and sonic.has_moods()
+        trace.stage("context", day=day.isoformat(), weekday=moment_weekday, daypart=moment_daypart, moment=moment_text, weather=weather_text, season=season_text,
+                    arc=arc, using_cache=using_cache, sonic=use_sonic)
+        pool_info: dict = {}
         try:
-            filtered_tracks = _get_tracks_from_cache_or_plex(
-                plex_client=media_client,
-                genres=genres,
-                decades=decades,
-                exclude_live=exclude_live,
-                min_rating=min_rating,
-                max_tracks_to_ai=max_tracks_to_ai,
-                artists=artists,
-                exclude_artists=exclude_artists,
-                include_untagged=include_untagged,
-            )
+            if use_sonic:
+                pool = [_cached_track_to_model(t) for t in library_cache.get_tracks_by_filters(
+                    genres=genres, decades=decades, min_rating=min_rating, exclude_live=exclude_live,
+                    limit=0, artists=artists, exclude_artists=exclude_artists, include_untagged=include_untagged,
+                )]
+                if discovery:
+                    yield emit("progress", {"step": "fetching", "message": "Finding a corner you rarely play..."})
+                    from backend import discovery as discovery_mod
+
+                    pool, info, discovery_text = discovery_mod.restrict(pool, remember=not save_to_history)
+                    pool_info.update(info)
+                scores: dict[str, float] = {}
+                if seed_track:
+                    wanted_moods = sonic.moods_for([seed_track.rating_key]).get(seed_track.rating_key, [])
+                    scores.update(sonic.seed_neighbour_scores(media_client, seed_track.rating_key))
+                else:
+                    yield emit("progress", {"step": "fetching", "message": "Matching your request to moods..."})
+                    request_text = " ".join(filter(None, [
+                        prompt, additional_notes,
+                        ", ".join(a for a in (refinement_answers or []) if a),
+                        moment_text, weather_text, season_text,
+                    ]))
+                    wanted_moods, mood_response = sonic.choose_moods(llm_client, request_text, sonic.mood_vocabulary())
+                    if mood_response is not None:
+                        mood_calls.append(mood_response)
+                mood_hits = sonic.mood_scores(wanted_moods)
+                for key, n in mood_hits.items():
+                    scores[key] = scores.get(key, 0) + n
+                # Fork addition: tracks that *sound* like the mood matches count too (audio analyzer vectors)
+                if seed_track:
+                    sound_seeds = [seed_track.rating_key]
+                else:
+                    best = max(mood_hits.values(), default=0)
+                    sound_seeds = [k for k, n in mood_hits.items() if n >= max(1, best - 1)][:600]
+                sound_bonus: dict[str, float] = {}
+                if not seed_track and wanted_moods:
+                    sound_bonus, model_info = audio.mood_model_scores(wanted_moods, sonic.plex_moods())
+                    pool_info.update(model_info)
+                if not sound_bonus and len(sound_seeds) >= (1 if seed_track else 5):
+                    sound_bonus = audio.similarity_scores(sound_seeds)
+                for key, bonus in sound_bonus.items():
+                    scores[key] = scores.get(key, 0) + bonus
+                pool_info.update(pool=len(pool), moods=wanted_moods, mood_hits=len(mood_hits),
+                                 sound_seeds=len(sound_seeds))
+                # Favourites (rated 4+ stars) a little higher
+                pool_info["favourites"] = sum(1 for t in pool if (t.user_rating or 0) >= 8)
+                for t in pool:
+                    if (t.user_rating or 0) >= 8:
+                        scores[t.rating_key] = scores.get(t.rating_key, 0) + (1.0 if t.user_rating >= 9 else 0.75)
+                # What was played / skipped (ListenBrainz), and what is usually played at this moment
+                avoid = set(avoid_keys or [])
+                try:
+                    listening.sync()
+                    played, leave_out = listening.feedback()
+                    for key, delta in played.items():
+                        if key in scores or delta < 0:
+                            scores[key] = scores.get(key, 0) + delta
+                    avoid |= leave_out
+                    pool_info.update(feedback_scored=len(played), feedback_down=sum(1 for d in played.values() if d < 0),
+                                     left_out=len(leave_out))
+                    # A little extra for what sounds like the music you play to the end
+                    taste = list(listening.roon_completed())
+                    if len(taste) >= TASTE_MIN:
+                        taste_bonus = audio.similarity_scores(taste, bonus=TASTE_BONUS)
+                        for key, bonus in taste_bonus.items():
+                            scores[key] = scores.get(key, 0) + bonus
+                        pool_info["taste_seeds"] = len(taste)
+                    # What ListenBrainz recommends (collaborative filtering + Weekly Exploration), only where the
+                    # track already fits the request
+                    lb_recs.refresh()
+                    recommended = 0
+                    for key, bonus in lb_recs.bonuses().items():
+                        if scores.get(key, 0) > 0:
+                            scores[key] += bonus
+                            lb_picked.add(key)
+                            recommended += 1
+                    pool_info["lb_recommended"] = recommended
+                    habit_artists = listening.moment_artists(moment_weekday, moment_daypart)
+                    if habit_artists:
+                        habits = {a.lower() for a in habit_artists}
+                        for t in pool:
+                            if t.artist.lower() in habits:
+                                scores[t.rating_key] = scores.get(t.rating_key, 0) + HABIT_BONUS
+                except Exception as e:
+                    logger.warning("Listening feedback failed: %s", e)
+                    pool_info["feedback_error"] = str(e)[:200]
+                limit = max_tracks_to_ai if max_tracks_to_ai > 0 else 2000
+                # One version per song (the album original), and the song's earliest year
+                avoided_songs = {variety.song_key(t.artist, t.title) for t in pool if t.rating_key in avoid}
+                pool, dropped = variety.best_versions(pool, scores)
+                avoid |= {t.rating_key for t in pool if variety.song_key(t.artist, t.title) in avoided_songs}
+                pool_info["versions_dropped"] = dropped
+                # What the other playlists already played today: not again, in any version (unless asked for by
+                # artist, or the pool is too small to spare them); their artists count a little less
+                if not artists:
+                    recent_runs = runlog.recent_tracks(variety.ARTIST_DAYS * 24)
+                    today = [t for t in recent_runs if t["hours_ago"] <= RECENT_HOURS]
+                    recent = variety.recent_song_keys(pool, today) - avoid
+                    if recent and len(pool) - len(avoid) - len(recent) >= 2 * min(limit, len(pool)) // 3:
+                        avoid |= recent
+                        pool_info["recent_avoided"] = len(recent)
+                    penalties = variety.artist_penalties(pool, recent_runs, RECENT_HOURS)
+                    for key, p in penalties.items():
+                        scores[key] = scores.get(key, 0) + p
+                    pool_info["artist_penalised"] = len(penalties)
+                filtered_tracks = sonic.rank_pool(pool, scores, limit, avoid=avoid)
+                in_pool = {t.rating_key for t in filtered_tracks}
+                seasonal_extra = [t for t in seasons.keyword_tracks(pool, day, seasonal)
+                                  if t.rating_key not in in_pool and t.rating_key not in avoid]
+                if seasonal_extra:
+                    filtered_tracks = filtered_tracks + seasonal_extra
+                    logger.info("Seasonal: %d extra tracks named after the moment", len(seasonal_extra))
+                track_moods = sonic.moods_for(t.rating_key for t in filtered_tracks)
+                track_feats = audio.features_for(t.rating_key for t in filtered_tracks)
+                pool_info.update(habit_artists=habit_artists[:12], avoided=len(avoid), scored=len(scores),
+                                 seasonal_extra=len(seasonal_extra), analysed=len(track_feats))
+                logger.info("Sonic pool: %d of %d tracks, moods=%s, scored=%d, avoided=%d, analysed=%d",
+                            len(filtered_tracks), len(pool), wanted_moods, len(scores), len(avoid),
+                            len(track_feats))
+                if wanted_moods:
+                    yield emit("progress", {"step": "fetching",
+                                            "message": "Leaning towards: " + ", ".join(wanted_moods).lower()})
+            else:
+                filtered_tracks = _get_tracks_from_cache_or_plex(
+                    plex_client=media_client,
+                    genres=genres,
+                    decades=decades,
+                    exclude_live=exclude_live,
+                    min_rating=min_rating,
+                    max_tracks_to_ai=max_tracks_to_ai,
+                    artists=artists,
+                    exclude_artists=exclude_artists,
+                    include_untagged=include_untagged,
+                )
         except PlexQueryError as e:
-            yield emit("error", {"message": f"Plex server error: {e}"})
+            yield fail(f"Plex server error: {e}")
             return
 
         logger.info("Got %d tracks", len(filtered_tracks))
+        trace.stage("pool", candidates=len(filtered_tracks), **pool_info)
 
         if not filtered_tracks:
-            yield emit("error", {"message": "No tracks match the selected filters. Try broadening your selection."})
+            yield fail("No tracks match the selected filters. Try broadening your selection.")
             return
 
         # Step 2: Report track count (sampling already done server-side)
@@ -261,10 +462,15 @@ def generate_playlist_stream(
         # Step 3: Build track list
         yield emit("progress", {"step": "preparing", "message": f"Preparing {len(filtered_tracks)} tracks for AI..."})
 
-        track_list = "\n".join(
-            f"{i+1}. {t.artist} - {t.title} ({t.album}, {t.year or 'Unknown year'})"
-            for i, t in enumerate(filtered_tracks)
-        )
+        def track_line(i: int, t: Track) -> str:
+            line = f"{i+1}. {t.artist} - {t.title} ({t.album}, {t.year or 'Unknown year'})"
+            mood_text = "; ".join(filter(None, [
+                sonic.describe(track_moods.get(t.rating_key, []), wanted_moods),
+                audio.describe(track_feats.get(t.rating_key)),
+            ]))
+            return f"{line} [{mood_text}]" if mood_text else line
+
+        track_list = "\n".join(track_line(i, t) for i, t in enumerate(filtered_tracks))
 
         # Build the generation prompt
         generation_parts = []
@@ -293,8 +499,38 @@ def generate_playlist_stream(
             if answered:
                 generation_parts.append(f"User preferences: {', '.join(answered)}")
 
-        generation_parts.append(f"\nSelect {track_count} tracks from this library:\n{track_list}")
+        if moment_text:
+            generation_parts.append(f"Moment: {moment_text}")
+        if weather_text:
+            generation_parts.append(weather_text)
+        if season_text:
+            generation_parts.append(f"Time of year: {season_text}")
 
+        if wanted_moods:
+            generation_parts.append(f"Target moods (Plex sonic analysis): {', '.join(wanted_moods)}")
+        if arc:
+            generation_parts.append(f"Energy shape: {audio.ARCS[arc]}. Pick tracks whose energy covers that range.")
+        if discovery_text:
+            generation_parts.append(
+                "This is a discovery mix: every listed track comes from one corner of the library (by sound) that the "
+                f"listener rarely plays and has not played in the past year. What is in that corner: {discovery_text}. "
+                "Pick the most rewarding tracks from it, with a few accessible ones as a way in.")
+        if habit_artists and not discovery:
+            generation_parts.append(
+                "Artists the listener often plays at this moment (a hint, not a rule): " + ", ".join(habit_artists))
+
+        # Scheduled mixes (no artists asked for): one track per artist, so a mix isn't half a few names
+        one_per_artist = not save_to_history and not artists
+        if one_per_artist:
+            generation_parts.append("Pick at most one track per artist.")
+
+        wanted_picks = track_count + max(3, round(track_count * 0.2))
+        generation_parts.append(
+            f"\nSelect {wanted_picks} tracks from this list, best first (the last few are spares in case a pick "
+            f"cannot be used). Only tracks from this list exist in the library:\n{track_list}")
+
+        if playlist_language():
+            generation_parts.append(f"Write every reason in {playlist_language()}.")
         generation_prompt = "\n\n".join(generation_parts)
 
         # Step 4: Call LLM
@@ -303,6 +539,8 @@ def generate_playlist_stream(
         logger.info("Calling LLM with prompt length: %d chars", len(generation_prompt))
         response = llm_client.generate(generation_prompt, GENERATION_SYSTEM)
         logger.info("LLM response received: %d input, %d output tokens", response.input_tokens, response.output_tokens)
+        trace.stage("llm", prompt_chars=len(generation_prompt), input_tokens=response.input_tokens,
+                    output_tokens=response.output_tokens, model=getattr(response, "model", None))
 
         # Step 5: Parse response
         yield emit("progress", {"step": "parsing", "message": "Parsing AI selections..."})
@@ -310,7 +548,7 @@ def generate_playlist_stream(
         track_selections = llm_client.parse_json_response(response)
 
         if not isinstance(track_selections, list):
-            yield emit("error", {"message": "LLM returned invalid track selection format"})
+            yield fail("LLM returned invalid track selection format")
             return
         # Small models sometimes return plain strings instead of {"artist", "title"} objects
         track_selections = [sel for sel in track_selections if isinstance(sel, dict)]
@@ -320,30 +558,54 @@ def generate_playlist_stream(
 
         matched_tracks: list[Track] = []
         used_keys: set[str] = set()
+        used_songs: set[str] = set()  # fork addition: one version of a song (remaster, alternate take...)
         track_reasons: dict[str, str] = {}
 
         if seed_track:
             used_keys.add(seed_track.rating_key)
 
+        unmatched: list[str] = []
+        duplicates = by_number = 0
+        used_artists: set[str] = set()
+        artist_spares: list[tuple[Track, str]] = []  # second tracks by an artist, used only if picks run short
         for selection in track_selections:
             if len(matched_tracks) >= track_count:
                 break
+            track = _pick_track(selection, filtered_tracks, used_keys)
+            if track is None:
+                unmatched.append(f"{selection.get('artist', '')} - {selection.get('title', '')}")
+                continue
+            by_number += track is _numbered(selection, filtered_tracks)
+            song = song_key(track)
+            if song in used_songs:
+                duplicates += 1
+                continue
+            artist_key = audio.primary_artist(track.artist)
+            if one_per_artist and artist_key in used_artists:
+                artist_spares.append((track, selection.get("reason") or ""))
+                used_songs.add(song)
+                used_keys.add(track.rating_key)
+                continue
+            used_artists.add(artist_key)
+            used_songs.add(song)
+            matched_tracks.append(track)
+            used_keys.add(track.rating_key)
+            if selection.get("reason"):
+                track_reasons[track.rating_key] = selection["reason"]
+        artist_repeats = 0
+        for track, reason in artist_spares:
+            if len(matched_tracks) >= track_count:
+                break
+            matched_tracks.append(track)
+            artist_repeats += 1
+            if reason:
+                track_reasons[track.rating_key] = reason
 
-            artist = selection.get("artist", "")
-            title = selection.get("title", "")
-            reason = selection.get("reason", "")
-
-            for track in filtered_tracks:
-                if track.rating_key in used_keys:
-                    continue
-
-                if _tracks_match(artist, title, track):
-                    matched_tracks.append(track)
-                    used_keys.add(track.rating_key)
-                    if reason:
-                        track_reasons[track.rating_key] = reason
-                    break
-
+        trace.stage("match", picks=len(track_selections), matched=len(matched_tracks), wanted=track_count,
+                    unmatched=len(unmatched), unmatched_examples=unmatched[:8], by_number=by_number,
+                    duplicates=duplicates, artist_skipped=len(artist_spares) - artist_repeats,
+                    artist_repeats=artist_repeats,
+                    **_pick_ranks(matched_tracks, filtered_tracks, scores))
         if not matched_tracks:
             if track_selections:
                 message = (
@@ -352,8 +614,30 @@ def generate_playlist_stream(
                 )
             else:
                 message = "The AI didn't pick any tracks. Try again, or rephrase your request."
-            yield emit("error", {"message": message})
+            yield fail(message)
             return
+
+        # A/B test (fork addition): half of the scheduled runs get an energy line that zigzags around the arc;
+        # run_insights compares the skips of both shapes
+        wave = not save_to_history and random.random() < 0.5
+        if use_sonic:
+            yield emit("progress", {"step": "matching", "message": "Ordering tracks so they flow..."})
+            vectors = audio.embedding_distances([t.rating_key for t in matched_tracks])
+            try:
+                distances, hoods = sonic.sonic_map(media_client, [t.rating_key for t in matched_tracks],
+                                                   light={a for a, _ in vectors})
+            except Exception as e:
+                logger.warning("Sonic distances failed: %s", e)
+                distances, hoods = {}, {}
+            flow_moods = sonic.moods_for(t.rating_key for t in matched_tracks)
+            keys = [t.rating_key for t in matched_tracks]
+            matched_tracks = sonic.order_by_flow(
+                matched_tracks, flow_moods, distances, hoods,
+                emb=vectors, feats=audio.features_for(keys), arc=arc, wave=audio.WAVE if wave else 0.0,
+            )
+        matched_tracks = spread_artists(matched_tracks)
+        flow_feats = audio.features_for(t.rating_key for t in matched_tracks)
+        trace.stage("flow", shape="wave" if wave and arc else "smooth", **_flow_summary(matched_tracks, flow_feats, arc))
 
         # Step 7: Generate narrative
         yield emit("progress", {"step": "narrative", "message": "Writing playlist narrative..."})
@@ -362,6 +646,7 @@ def generate_playlist_stream(
         narrative_calls: list = []
         playlist_title, narrative = generate_narrative(track_selections, llm_client, user_request, narrative_calls)
         logger.info("Generated narrative: title='%s', narrative_len=%d", playlist_title, len(narrative))
+        trace.stage("narrative", title=playlist_title, chars=len(narrative))
 
         # Emit narrative event for frontend
         yield emit("narrative", {
@@ -377,7 +662,7 @@ def generate_playlist_stream(
         yield emit("progress", {"step": "complete", "message": "Playlist ready!"})
 
         # Track selection plus the narrative call(s)
-        calls = [response, *narrative_calls]
+        calls = [*mood_calls, response, *narrative_calls]
         token_count = sum(call.total_tokens for call in calls)
         estimated_cost = sum(call.estimated_cost() for call in calls)
         logger.info("Building GenerateResponse: tokens=%s, cost=%s", token_count, estimated_cost)
@@ -394,7 +679,7 @@ def generate_playlist_stream(
             logger.info("GenerateResponse built successfully with %d tracks", len(result.tracks))
         except Exception as e:
             logger.exception("Failed to build GenerateResponse: %s", e)
-            yield emit("error", {"message": f"Failed to build response: {e}"})
+            yield fail(f"Failed to build response: {e}")
             return
 
         # Send tracks in batches to work around iOS Safari dropping large SSE events.
@@ -436,6 +721,11 @@ def generate_playlist_stream(
                 "exclude_live": exclude_live,
                 "min_rating": min_rating,
                 "max_tracks_to_ai": max_tracks_to_ai,
+                "seasonal": seasonal,
+                "moment_weekday": moment_weekday,
+                "moment_daypart": moment_daypart,
+                "use_weather": use_weather,
+                "moment_auto": moment_auto,
             }
             if save_to_history:
                 result_id = library_cache.save_result(
@@ -461,6 +751,17 @@ def generate_playlist_stream(
             "narrative": result.narrative,
             "track_reasons": result.track_reasons,
         }
+        if moment_text:
+            complete_data["moment_label"] = dayparts.label_nl(moment_weekday, moment_daypart).capitalize()
+        trace.finish(
+            "ok", cost=estimated_cost, tokens=token_count, title=playlist_title,
+            tracks=[{"rating_key": t.rating_key, "artist": t.artist, "title": t.title, "year": t.year,
+                     "reason": track_reasons.get(t.rating_key, ""),
+                     **{k: (flow_feats.get(t.rating_key) or {}).get(k) for k in ("bpm", "bpm_conf", "camelot", "key_conf", "energy")},
+                     **({"lb": True} if t.rating_key in lb_picked else {})}
+                    for t in matched_tracks],
+        )
+        complete_data["run_id"] = trace.run_id
         if result_id:
             complete_data["result_id"] = result_id
             complete_data["schedulable"] = not seed_track
@@ -473,7 +774,55 @@ def generate_playlist_stream(
 
     except Exception as e:
         logger.exception("Error during playlist generation")
-        yield emit("error", {"message": str(e)})
+        yield fail(str(e), e)
+
+
+def _pick_ranks(picked: list[Track], candidates: list[Track], scores: dict[str, float]) -> dict:
+    """Where the AI's picks sat in the candidate pool, ranked by score (1 = best). Shows whether a smaller pool
+    would have held them, and how often the AI took one of the random 'explore' tracks (score 0)."""
+    if not scores or not picked:
+        return {}
+    ranked = sorted(candidates, key=lambda t: -scores.get(t.rating_key, 0.0))
+    rank = {t.rating_key: i + 1 for i, t in enumerate(ranked)}
+    ranks = sorted(rank[t.rating_key] for t in picked if t.rating_key in rank)
+    if not ranks:
+        return {}
+    return {
+        "pick_rank_median": ranks[len(ranks) // 2], "pick_rank_p90": ranks[min(len(ranks) - 1, int(len(ranks) * 0.9))],
+        "pick_rank_max": ranks[-1], "picks_in_top_500": sum(1 for r in ranks if r <= 500),
+        "picks_in_top_1000": sum(1 for r in ranks if r <= 1000),
+        "picks_explore": sum(1 for t in picked if scores.get(t.rating_key, 0.0) <= 0),
+        "pool_size": len(candidates),
+    }
+
+
+def _flow_summary(tracks: list[Track], feats: dict[str, dict], arc: str | None) -> dict:
+    """How well the final order flows: harmonic steps, tempo jumps and the energy line (for the run log)."""
+    steps, jumps = [], []
+    unknown_keys = 0  # transitions where a key is not sure enough to judge: not counted as harmonic or clashing
+    for a, b in zip(tracks, tracks[1:]):
+        fa, fb = feats.get(a.rating_key), feats.get(b.rating_key)
+        step = audio.camelot_steps((fa or {}).get("camelot"), (fb or {}).get("camelot"))
+        jump = audio.tempo_jump(fa, fb)
+        if step is not None and audio.key_sure(fa) and audio.key_sure(fb):
+            steps.append(step)
+        else:
+            unknown_keys += 1
+        if jump is not None:
+            jumps.append(abs(jump))
+    energy = [round(feats[t.rating_key]["energy"], 2) for t in tracks
+              if (feats.get(t.rating_key) or {}).get("energy") is not None]
+    return {
+        "arc": arc, "analysed": sum(1 for t in tracks if t.rating_key in feats),
+        "harmonic": sum(1 for x in steps if x <= 1), "clashing": sum(1 for x in steps if x >= 3),
+        "keys_unsure": unknown_keys,
+        "tempo_jump_mean": round(sum(jumps) / len(jumps), 3) if jumps else None,
+        "tempo_jump_max": round(max(jumps), 3) if jumps else None,
+        "energy_jump_mean": round(sum(abs(x - y) for x, y in zip(energy, energy[1:])) / (len(energy) - 1), 3)
+        if len(energy) > 1 else None,
+        "energy_jump_max": round(max(abs(x - y) for x, y in zip(energy, energy[1:])), 2) if len(energy) > 1 else None,
+        "energy": energy,
+    }
 
 
 GENERATION_SYSTEM = """You are a music curator creating a playlist from a user's music library.
@@ -483,18 +832,25 @@ You will be given:
 2. A numbered list of tracks that are available in their library
 
 Your task is to select tracks that best match the user's request. For each track, include a brief reason (1 sentence) explaining why it fits.
+The order of the playlist is decided afterwards, so a reason must describe the track itself (its sound, mood, story) and never its place: no "opener", "to close", "after the peak", "first", "last" or "transition".
 
 Guidelines:
 - Select tracks that fit the mood, era, style, and other aspects of the request
 - Vary the selection - don't pick too many tracks from the same album, or from the same artist unless the user asked for specific artists
 - Consider the flow of the playlist - how tracks will sound in sequence
+- Tracks may end in [brackets] with mood tags and measurements from audio analysis (tempo in bpm,
+  low/mid/high energy, dark/bright, acoustic, instrumental). They describe how the track actually sounds:
+  trust them over what you assume from the title, especially for unknown artists
 - If using a seed track, don't include the seed track itself in the results
+
+Only pick tracks from the numbered list: a track you know but that is not on the list is not in the library.
 
 Return ONLY a JSON array like:
 [
-  {"artist": "Artist Name", "album": "Album Name", "title": "Track Title", "reason": "Brief explanation of why this track fits."},
+  {"n": 412, "artist": "Artist Name", "title": "Track Title", "reason": "Brief explanation of why this track fits."},
   ...
 ]
+where n is the track's number in the list.
 
 No markdown formatting, no explanations - just the JSON array."""
 
@@ -508,11 +864,73 @@ Given the user's original request and the track selections (with reasons), creat
    - Mentions 3-4 specific songs by name (use single quotes around song names, e.g. 'Skinny Love')
 
 Sound like a passionate music lover. Be concise.
+Write the title and narrative in the language of the user's request.
 
 Return ONLY valid JSON:
 {"title": "Creative Title Here", "narrative": "Your brief narrative with 'song names' in single quotes..."}
 
 No markdown formatting, no explanations - just the JSON object."""
+
+
+_VERSION_NOISE = re.compile(r"\s*[\(\[][^\)\]]*[\)\]]|\s+-\s+.*$")
+
+
+def playlist_language() -> str:
+    """Fork addition: PLAYLIST_LANGUAGE (e.g. "Dutch") fixes the language of titles, narratives and reasons;
+    unset, the model follows the request (which it does not always do)."""
+    return (os.environ.get("PLAYLIST_LANGUAGE") or "").strip()
+
+
+def song_key(track: Track) -> str:
+    """Same song regardless of version: title without "(Remastered)", "[Live]", " - 2013 Remaster", and the main artist."""
+    from backend.plex_client import simplify_string
+
+    title = _VERSION_NOISE.sub("", track.title or "") or (track.title or "")
+    artist = re.split(r"[;,&]| feat\.? | with ", (track.artist or "").lower())[0].strip()
+    return f"{simplify_string(artist)}|{simplify_string(title)}"
+
+
+def spread_artists(tracks: list[Track]) -> list[Track]:
+    """Reorder so the same artist never plays twice in a row where that can be avoided (fork addition).
+
+    Keeps the AI's order otherwise: each slot takes the earliest remaining track by a different artist.
+    """
+    def key(t: Track) -> str:
+        return re.split(r"[;,&]| feat\.? | with ", (t.artist or "").lower())[0].strip()
+
+    remaining, ordered = list(tracks), []
+    while remaining:
+        pick = next((i for i, t in enumerate(remaining) if not ordered or key(t) != key(ordered[-1])), 0)
+        ordered.append(remaining.pop(pick))
+    return ordered
+
+
+def _numbered(selection: dict, candidates: list[Track]) -> Track | None:
+    """The candidate the AI referred to by its list number, if the number is valid and its title roughly agrees
+    (a model can be off by one line; then the name decides)."""
+    from rapidfuzz import fuzz
+    from backend.plex_client import simplify_string
+
+    try:
+        n = int(selection.get("n"))
+    except (TypeError, ValueError):
+        return None
+    if not 1 <= n <= len(candidates):
+        return None
+    track = candidates[n - 1]
+    title = selection.get("title")
+    if title and fuzz.ratio(simplify_string(str(title)), simplify_string(track.title)) < 60:
+        return None
+    return track
+
+
+def _pick_track(selection: dict, candidates: list[Track], used: set[str]) -> Track | None:
+    """A pick: by list number first, then by artist and title."""
+    track = _numbered(selection, candidates)
+    if track is not None and track.rating_key not in used:
+        return track
+    artist, title = str(selection.get("artist", "")), str(selection.get("title", ""))
+    return next((t for t in candidates if t.rating_key not in used and _tracks_match(artist, title, t)), None)
 
 
 def _tracks_match(llm_artist: str, llm_title: str, library_track: Track) -> bool:

@@ -13,3 +13,6 @@ unidecode
 httpx
 json-repair
 readability-lxml
+numpy
+pillow
+roonapi

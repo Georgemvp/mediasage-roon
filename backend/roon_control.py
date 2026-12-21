@@ -1,0 +1,120 @@
+"""Fork addition: start a generated playlist on a Roon zone.
+
+MediaSage registers as a Roon extension ("MediaSage") on ROON_CORE_HOST:ROON_CORE_PORT (default
+host.docker.internal:9330). The first time, enable it once in Roon: Settings -> Extensions. The token Roon
+hands out is kept in data/roon_token.txt, so that is a one-time step. Roon knows the generated playlists
+through the M3U8 files in ROON_PLAYLIST_DIR, by file name, which is the playlist title.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import threading
+import time
+from typing import Any
+
+from backend import library_cache
+
+logger = logging.getLogger(__name__)
+
+APPINFO = {
+    "extension_id": "nl.mediasage.roon",
+    "display_name": "MediaSage",
+    "display_version": "1.0",
+    "publisher": "MediaSage (fork)",
+    "email": "noreply@example.com",
+    "website": "https://github.com/ecwilsonaz/mediasage",
+}
+
+_state: dict[str, Any] = {"api": None, "status": "off", "error": None, "since": None}
+_lock = threading.Lock()
+
+
+def enabled() -> bool:
+    return (os.environ.get("ROON_CONTROL") or "on").lower() not in ("off", "0", "false", "no")
+
+
+def _token_path():
+    return library_cache.DATA_DIR / "roon_token.txt"
+
+
+def _connect() -> None:
+    from roonapi import RoonApi
+
+    host = os.environ.get("ROON_CORE_HOST") or "host.docker.internal"
+    port = int(os.environ.get("ROON_CORE_PORT") or 9330)
+    path = _token_path()
+    token = path.read_text().strip() if path.exists() else None
+    while enabled():
+        try:
+            _state.update(status="waiting" if not token else "connecting", error=None)
+            api = RoonApi(APPINFO, token, host, port, blocking_init=True)
+            if api.token:
+                path.write_text(api.token)
+                token = api.token
+            _state.update(api=api, status="connected", since=time.time())
+            logger.info("Roon: connected to the Core at %s:%s", host, port)
+            # Fork addition: watch what is played, for exact skips (backend/roon_plays.py)
+            from backend import roon_plays
+
+            api.register_state_callback(roon_plays.on_state(api), event_filter=["zones_changed", "zones_seek_changed"])
+            # roonapi reconnects by itself; watch for it giving up
+            while enabled() and api.ready:
+                time.sleep(30)
+            _state.update(status="lost")
+        except Exception as e:
+            _state.update(status="error", error=str(e)[:200])
+            logger.warning("Roon connection failed: %s", e)
+        time.sleep(60)
+
+
+def start() -> None:
+    """Connect in the background (idempotent). Never raises."""
+    if not enabled():
+        return
+    with _lock:
+        if _state.get("thread") and _state["thread"].is_alive():
+            return
+        try:
+            import roonapi  # noqa: F401
+        except ImportError:
+            _state.update(status="error", error="roonapi is not installed")
+            return
+        t = threading.Thread(target=_connect, name="roon-control", daemon=True)
+        _state["thread"] = t
+        t.start()
+
+
+def zones() -> list[dict[str, Any]]:
+    api = _state.get("api")
+    if not api or _state["status"] != "connected":
+        return []
+    out = []
+    for zone_id, z in (api.zones or {}).items():
+        now = (z.get("now_playing") or {}).get("three_line") or {}
+        out.append({"id": zone_id, "name": z.get("display_name") or "?", "state": z.get("state") or "",
+                    "now_playing": " - ".join(filter(None, [now.get("line2"), now.get("line1")]))})
+    return sorted(out, key=lambda z: z["name"].lower())
+
+
+def status() -> dict[str, Any]:
+    hints = {
+        "waiting": "Enable 'MediaSage' once in Roon: Settings -> Extensions.",
+        "connecting": "Connecting to the Roon Core...",
+        "lost": "Connection to Roon lost; retrying.",
+    }
+    return {"enabled": enabled(), "status": _state["status"], "error": _state["error"],
+            "hint": hints.get(_state["status"]), "zones": zones()}
+
+
+def play_playlist(zone_id: str, title: str, shuffle: bool = False) -> None:
+    """Play a playlist (by its Roon name) on a zone. Raises RuntimeError with a readable message."""
+    api = _state.get("api")
+    if not api or _state["status"] != "connected":
+        raise RuntimeError(status()["hint"] or "Roon is not connected")
+    if zone_id not in (api.zones or {}):
+        raise RuntimeError("Unknown Roon zone")
+    # A playlist's action list starts with "Play Now"; "Shuffle" is one of the others
+    if not api.play_media(zone_id, ["Playlists", title], "Shuffle" if shuffle else None):
+        raise RuntimeError(f"Roon did not find the playlist '{title}' (is it imported from the playlist folder?)")
