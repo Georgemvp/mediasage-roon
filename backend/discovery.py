@@ -118,6 +118,16 @@ def _recent_corners() -> list[set[str]]:
     return out
 
 
+def history(limit: int = ROTATION) -> list[dict[str, Any]]:
+    """The corners of the last weeks, newest first: when, and what the AI was told the corner holds."""
+    conn = _conn()
+    try:
+        rows = conn.execute("SELECT at, label FROM discovery_history ORDER BY at DESC LIMIT ?", (limit,)).fetchall()
+    finally:
+        conn.close()
+    return [{"at": at, "description": label or ""} for at, label in rows]
+
+
 def choose(pool: list[Any], played: Counter, assign: dict[str, int], centroids, recent: list[set[str]]) -> dict | None:
     """A corner you hardly visit, nearest your taste: {"cluster", "keys" (unplayed tracks in it), "visit_ratio",
     ...} or None."""

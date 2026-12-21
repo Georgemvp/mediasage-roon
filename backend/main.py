@@ -957,7 +957,7 @@ async def discovery_playlist(request: DiscoveryPlaylistRequest) -> dict:
 async def discovery_status() -> dict:
     from backend import discovery
 
-    return discovery.state()
+    return {**discovery.state(), "recent": discovery.history()}
 
 
 @app.post("/api/moods/sync")

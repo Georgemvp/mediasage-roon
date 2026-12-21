@@ -75,6 +75,8 @@ def test_restrict_remembers_the_corner_and_describes_it(monkeypatch):
     assert "Various" not in discovery.describe([track("v", artist="Various Artists")])
     assert discovery.restrict(pool)[1].get("discovery_cluster") == 2
     assert discovery.restrict(pool)[1] == {"discovery": "no corner left"}
+    recent = discovery.history()
+    assert len(recent) == 2 and "Jazz" in recent[1]["description"] and recent[0]["at"] >= recent[1]["at"]
 
 
 def test_restrict_without_sound_data_keeps_the_pool(monkeypatch):
