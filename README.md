@@ -86,6 +86,14 @@
 > short; `match.artist_repeats` in the run log). The habit hint for a weekday + daypart is a small bonus (0.4).
 > A library sync leaves out tracks Plex marked as deleted (file gone).
 >
+> **Taste model** (`backend/taste.py`): learns which *sound* you choose from what you listen to. A logistic model on
+> the CLAP vectors, trained on the tracks you played in the last two years (ListenBrainz listens and Roon plays to
+> the end; skips count as "no") against the rest of the library, retrained as new listens come in. At every
+> training it first predicts your last 14 days from what came before (AUC, kept per day in `taste_history`, shown in
+> `/api/health` -> `taste`); a model per daypart joins only where it predicts better. The 5,000 tracks that sound
+> most like you get a bonus (up to 0.5). The whole ListenBrainz history is fetched once in the background
+> (`listening.backfill()`; the regular sync only reads new listens).
+>
 > **ListenBrainz recommendations** (`backend/lb_recs.py`): once a day the 1000 collaborative-filtering
 > recommendations for `LISTENBRAINZ_USER` and the latest *Weekly Exploration* playlist are matched to the library.
 > A recommended track that already fits the request gets a bonus (up to 0.35, Weekly Exploration 0.5); it never
