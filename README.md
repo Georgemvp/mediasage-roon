@@ -79,6 +79,34 @@
 > run it replaces (same `run_id`), `votes.jsonl` and `roon.jsonl` the thumbs and plays; the ordinary log goes to
 > `mediasage.log`. `GET /api/logs/{kind}` reads them; `python3 tools/analyse_runs.py` sums them up (skip rate
 > by position, energy, tempo, arc and moment; slow stages; unmatched AI picks) to see what to tune next.
+>
+> **Variety**: one version per song (the album original wins), tracks another playlist got in the last 36 hours
+> stay out, a daypart mix doesn't repeat its own tracks for a week, artists played in the last 4 days get a
+> penalty that fades, and scheduled mixes take at most one track per artist (a second only when the picks fall
+> short; `match.artist_repeats` in the run log). The habit hint for a weekday + daypart is a small bonus (0.4).
+> A library sync leaves out tracks Plex marked as deleted (file gone).
+>
+> **ListenBrainz recommendations** (`backend/lb_recs.py`): once a day the 1000 collaborative-filtering
+> recommendations for `LISTENBRAINZ_USER` and the latest *Weekly Exploration* playlist are matched to the library.
+> A recommended track that already fits the request gets a bonus (up to 0.35, Weekly Exploration 0.5); it never
+> pulls in tracks that don't fit. Status in `/api/health` (`listening.recommendations`), hits in `pool.lb_recommended`.
+>
+> **Energy line A/B test**: half of the scheduled mixes follow their energy arc with a zigzag of +/-0.12
+> (alternating energy, after [an album sequencing study](https://arxiv.org/abs/2408.04383)), the other half a smooth
+> line. The run log has `flow.shape` (`wave`/`smooth`); `GET /api/insights` compares the skip rates per shape and
+> for ListenBrainz-recommended tracks.
+>
+> **Musical journey** (`backend/journey.py`, `POST /api/journey/stream` with `start_key`, `end_key`,
+> `track_count`): a playlist that walks from one track to another through the CLAP sound space. Each step aims
+> at the next point on the great circle between both tracks and stays close to the previous track; one track per
+> artist and per song. In the UI: the seed track step, "Or: a musical journey". Same SSE events as a generation.
+>
+> **Weekly discovery mix** (`backend/discovery.py`): the library is grouped into 48 sound corners (k-means on
+> the CLAP vectors). Each week the mix picks a corner you visit rarely (5-50% of the plays its size suggests),
+> nearest to the sound of what you do play, that didn't overlap a corner of the last weeks; only tracks you
+> haven't played in a year count. `POST /api/discovery/playlist` creates the playlist "Ontdekkingsmix"
+> (`title`, `weekday` 0-6 = Mon-Sun, default Friday, `hour` 7, `track_count` 25) with a weekly schedule; the
+> chosen corner is in `pool.discovery_*` of the run log. `GET /api/discovery` shows whether it is being made.
 
 **AI-powered playlists and album recommendations for Plex and Jellyfin—using only music you actually own.**
 
@@ -599,13 +627,19 @@ uvicorn backend.main:app --reload --port 5765
 
 ```bash
 pytest tests/ -v
+ruff check backend tools tests
 ```
+
+Dependencies are pinned in `requirements.txt`, compiled from `requirements.in`
+(`uv pip compile requirements.in -o requirements.txt --python-version=3.14`); check them with
+`uvx pip-audit -r requirements.txt`.
 
 ### Tech Stack
 
-- **Backend:** Python 3.11+, FastAPI, python-plexapi, httpx (Jellyfin REST API), rapidfuzz
+- **Backend:** Python 3.14, FastAPI, python-plexapi, httpx (Jellyfin REST API), rapidfuzz
 - **Frontend:** Vanilla HTML/CSS/JS (no build step)
-- **LLM SDKs:** anthropic, openai, google-genai (+ Ollama via REST API)
+- **LLM SDKs:** anthropic, openai, google-genai; Mistral through the OpenAI-compatible API (+ Ollama via REST API)
+- **Sound vectors and models:** numpy (CLAP vectors from the RoonSage Analyzer, k-means, mood models)
 - **Deployment:** Docker
 
 ---
@@ -655,6 +689,31 @@ Interactive documentation available at `/docs` when running.
 | `/api/ollama/status` | GET | Ollama connection status |
 | `/api/ollama/models` | GET | List available Ollama models |
 | `/api/ollama/model-info` | GET | Get model details (context window) |
+
+Fork additions:
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/api/journey/stream` | POST | Stream a musical journey from `start_key` to `end_key` (SSE) |
+| `/api/discovery/playlist` | POST | Create the weekly discovery playlist and its schedule (202, runs in the background) |
+| `/api/discovery` | GET | Whether the discovery playlist is being made, and its last error |
+| `/api/dayparts/playlist` | POST | Create the rolling daypart playlist ("Dagdeelmix") |
+| `/api/dayparts` | GET | Current and coming daypart |
+| `/api/seasons/now` | GET | What today's date means (season, nearby occasions) |
+| `/api/moods/sync` | POST | Re-read the Plex moods |
+| `/api/audio/import` | POST | Re-read the analyzer features file |
+| `/api/feedback` | POST | Thumbs up (Plex rating 10) or down (never again in that playlist) |
+| `/api/listening` | GET | ListenBrainz feedback per scheduled playlist (cached 5 minutes) |
+| `/api/listening/week` | GET | Summary of the past week |
+| `/api/insights` | GET | Skip rates per dimension, only differences that hold up |
+| `/api/logs/{kind}` | GET | Read a run log (`runs`, `refreshes`, `feedback`, `votes`, `roon`) |
+| `/api/schedules/{id}/history` | GET | Past runs of a schedule with cost, moment and listening |
+| `/api/schedules/{id}/tracks` | GET | Tracks of the latest run with the AI's reason |
+| `/api/schedules/{id}/cover` | POST | Make the playlist's cover again from its current tracks |
+| `/api/roon` | GET | Roon export folder, extension connection and zones |
+| `/api/roon/play` | POST | Start a playlist on a Roon zone |
+| `/api/library/stats/cached` | GET | Genre/decade statistics from the local cache (no Plex round-trip) |
+| `/api/external-art` | GET | Proxy external album art (Cover Art Archive) |
 
 ---
 
