@@ -13,7 +13,7 @@ from backend.llm_client import get_llm_client
 from backend.models import GenerateResponse, Track
 from backend.plex_client import PlexQueryError
 from backend.config import get_current_media_client
-from backend import audio, dayparts, library_cache, listening, runlog, seasons, sonic, variety, weather
+from backend import audio, dayparts, lb_recs, library_cache, listening, runlog, seasons, sonic, variety, weather
 
 logger = logging.getLogger(__name__)
 
@@ -366,6 +366,15 @@ def generate_playlist_stream(
                         for key, bonus in taste_bonus.items():
                             scores[key] = scores.get(key, 0) + bonus
                         pool_info["taste_seeds"] = len(taste)
+                    # What ListenBrainz recommends (collaborative filtering + Weekly Exploration), only where the
+                    # track already fits the request
+                    lb_recs.refresh()
+                    recommended = 0
+                    for key, bonus in lb_recs.bonuses().items():
+                        if scores.get(key, 0) > 0:
+                            scores[key] += bonus
+                            recommended += 1
+                    pool_info["lb_recommended"] = recommended
                     habit_artists = listening.moment_artists(moment_weekday, moment_daypart)
                     if habit_artists:
                         habits = {a.lower() for a in habit_artists}

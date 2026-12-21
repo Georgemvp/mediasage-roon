@@ -99,7 +99,7 @@ from backend.models import (
 from backend.plex_client import PlexClient as PlexClientInstance, get_plex_client, init_plex_client
 from backend.jellyfin_client import JellyfinClient, get_jellyfin_client, init_jellyfin_client
 from backend import (
-    audio, covers, dayparts, genre_groups, library_cache, listening, roon_control, roon_export, scheduler, seasons,
+    audio, covers, dayparts, genre_groups, lb_recs, library_cache, listening, roon_control, roon_export, scheduler, seasons,
     sonic, weather,
 )
 from backend.model_catalog import CATALOG_BY_ID, MODEL_CATALOG
@@ -407,7 +407,7 @@ async def health_check() -> HealthResponse:
 def _subsystem_status() -> dict[str, Any]:
     """These read SQLite; off the event loop so a long import can never make the whole server unreachable."""
     return {"roon": roon_export.status(), "sonic": sonic.status(), "audio": audio.status(),
-            "listening": listening.status()}
+            "listening": {**listening.status(), "recommendations": lb_recs.status()}}
 
 
 # =============================================================================
