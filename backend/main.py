@@ -927,6 +927,39 @@ async def dayparts_playlist(request: DaypartPlaylistRequest) -> dict:
     return dayparts.state()
 
 
+class DiscoveryPlaylistRequest(BaseModel):
+    """Fork addition: the weekly discovery mix (backend/discovery.py)."""
+
+    title: str = Field("Ontdekkingsmix", min_length=1, max_length=200)
+    prompt: str = Field("", max_length=1000)
+    track_count: int = Field(25, ge=5, le=100)
+    weekday: int = Field(4, ge=0, le=6)   # 0 = Monday
+    hour: int = Field(7, ge=0, le=23)
+    timezone: str = "Europe/Amsterdam"
+
+
+@app.post("/api/discovery/playlist", status_code=202)
+async def discovery_playlist(request: DiscoveryPlaylistRequest) -> dict:
+    """Fork addition: create the weekly discovery playlist in the background (about a minute)."""
+    from backend import discovery
+
+    media_client = get_current_media_client()
+    if not media_client or not media_client.is_connected():
+        raise HTTPException(status_code=503, detail="Media server not connected")
+    if not get_llm_client():
+        raise HTTPException(status_code=400, detail="No AI provider is configured")
+    if not discovery.create_weekly(request.model_dump()):
+        raise HTTPException(status_code=409, detail="The discovery playlist is being created already")
+    return discovery.state()
+
+
+@app.get("/api/discovery")
+async def discovery_status() -> dict:
+    from backend import discovery
+
+    return discovery.state()
+
+
 @app.post("/api/moods/sync")
 async def sync_moods() -> dict:
     """Fork addition: re-read Plex moods now (normally ~daily after a library sync)."""
@@ -1375,6 +1408,30 @@ async def preview_filters(request: FilterPreviewRequest) -> FilterPreviewRespons
 # =============================================================================
 # Generation Endpoints
 # =============================================================================
+
+
+class JourneyRequest(BaseModel):
+    """Fork addition: a musical journey from one track to another (backend/journey.py)."""
+    start_key: str
+    end_key: str
+    track_count: int = Field(25, ge=5, le=100)
+    exclude_live: bool = True
+
+
+@app.post("/api/journey/stream")
+async def journey_sse(request: JourneyRequest) -> StreamingResponse:
+    """Fork addition: a playlist that travels through the sound space from one track to another."""
+    from backend import journey
+
+    if request.start_key == request.end_key:
+        raise HTTPException(status_code=400, detail="Pick two different tracks")
+    if not library_cache.has_cached_tracks():
+        raise HTTPException(status_code=503, detail="The library cache is empty; sync the library first")
+    return StreamingResponse(
+        journey.journey_stream(request.start_key, request.end_key, request.track_count, request.exclude_live),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.post("/api/generate/stream")

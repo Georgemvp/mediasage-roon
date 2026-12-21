@@ -364,6 +364,21 @@
                         <button id="continue-to-filters-btn" class="btn btn-primary">
                             Continue to Filters
                         </button>
+
+                        <!-- Fork addition: musical journey from the seed track to another (backend/journey.py) -->
+                        <div class="journey-section">
+                            <h3>Or: a musical journey</h3>
+                            <p class="step-description">Pick where to end up. The playlist travels in small steps through
+                                the sound of your library from this track to that one, one track per artist.</p>
+                            <div class="search-container">
+                                <input type="text" id="journey-search-input" class="search-input"
+                                       placeholder="Search the destination track..." aria-label="Search destination track">
+                                <button id="journey-search-btn" class="btn btn-secondary">Search</button>
+                            </div>
+                            <div id="journey-results" class="search-results" role="listbox" aria-label="Destination tracks"></div>
+                            <div id="journey-end" class="selected-track" hidden></div>
+                            <button id="journey-btn" class="btn btn-primary" hidden>Make the journey</button>
+                        </div>
                         <p id="llm-required-hint-dimensions" class="llm-required-hint" hidden>
                             <a href="#" data-view="settings">Configure an LLM provider</a> to continue
                         </p>
