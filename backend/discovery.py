@@ -221,18 +221,24 @@ def state() -> dict[str, Any]:
     return dict(_state)
 
 
+def _request(options: dict[str, Any]) -> dict[str, Any]:
+    from backend.models import GenerateRequest
+
+    return GenerateRequest(
+        prompt=options.get("prompt") or DEFAULT_PROMPT, genres=[], decades=[],
+        track_count=options.get("track_count", 25), seasonal="off",
+        max_tracks_to_ai=options.get("max_tracks_to_ai", 1000), discovery=True,
+    ).model_dump(exclude={"seed_track", "additional_notes"})
+
+
 def _create(options: dict[str, Any]) -> None:
     from backend import covers, dayparts, scheduler
     from backend.config import get_current_media_client
-    from backend.models import GenerateRequest
 
     media_client = get_current_media_client()
     if not media_client or not media_client.is_connected():
         raise RuntimeError("media server not connected")
-    request = GenerateRequest(
-        prompt=options.get("prompt") or DEFAULT_PROMPT, track_count=options.get("track_count", 25),
-        seasonal="off", max_tracks_to_ai=options.get("max_tracks_to_ai", 1000), discovery=True,
-    ).model_dump(exclude={"seed_track", "additional_notes"})
+    request = _request(options)
     keys, narrative, cost, _ = dayparts._generate(request)
     name = (options.get("title") or DEFAULT_TITLE).strip()
     saved = media_client.create_playlist(name, keys, narrative)

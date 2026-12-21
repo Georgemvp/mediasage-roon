@@ -88,3 +88,8 @@ def test_of_the_rarely_visited_corners_the_one_nearest_your_taste_wins():
     centroids = np.array([[1.0, 0.0], [-1.0, 0.0], [0.9, 0.44]], dtype=np.float32)   # now corner 2 is nearer
     corner = discovery.choose(pool, played, assign, centroids, recent=[])
     assert corner["cluster"] == 2 and corner["taste_closeness"] > 0.8
+
+
+def test_the_weekly_request_is_a_valid_discovery_request():
+    request = discovery._request({"track_count": 20})
+    assert request["discovery"] is True and request["track_count"] == 20 and request["genres"] == []
