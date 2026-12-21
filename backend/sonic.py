@@ -384,7 +384,7 @@ def _distance(
 def order_by_flow(
     tracks: list[Any], moods: dict[str, list[str]], sonic: dict[tuple[str, str], float] | None = None,
     hoods: dict[str, set[str]] | None = None, emb: dict[tuple[str, str], float] | None = None,
-    feats: dict[str, dict] | None = None, arc: str | None = None,
+    feats: dict[str, dict] | None = None, arc: str | None = None, wave: float = 0.0,
 ) -> list[Any]:
     """Greedy path: each next track is the closest remaining one, counting rough transitions (tempo, key,
     energy) and, with an energy arc, how far a track's energy is from where the arc wants to be.
@@ -403,7 +403,7 @@ def order_by_flow(
     def arc_cost(key: str, position: int) -> float:
         if not use_arc or key not in erank:
             return 0.0
-        return audio.ARC_WEIGHT * abs(erank[key] - audio.arc_target(arc, position / max(n - 1, 1)))
+        return audio.ARC_WEIGHT * abs(erank[key] - audio.wave_target(arc, position / max(n - 1, 1), position, wave))
 
     keys = [t.rating_key for t in tracks]
     step = [[0.0 if i == j else _distance(a, b, moods, sonic, hoods, emb)

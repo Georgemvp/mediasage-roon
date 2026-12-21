@@ -45,9 +45,9 @@ def test_rotation(monkeypatch):
 def test_analyse_joins_feedback_to_run(tmp_path):
     d = runlog.log_dir()
     t = runlog.Trace(schedule="Regen", request={"moment_daypart": "evening"})
-    t.stage("flow", arc="wind_down", harmonic=3, clashing=1)
+    t.stage("flow", arc="wind_down", shape="wave", harmonic=3, clashing=1)
     t.stage("match", picks=4, matched=3, unmatched=1)
-    t.finish("ok", cost=0.002, tracks=[{"rating_key": k, "energy": e, "bpm": b}
+    t.finish("ok", cost=0.002, tracks=[{"rating_key": k, "energy": e, "bpm": b, **({"lb": True} if k == "3" else {})}
                                       for k, e, b in (("1", 0.3, 80), ("2", 0.6, 120), ("3", 0.9, 140))])
     runlog.write("feedback", {"run_id": t.run_id, "in_order": True, "heard_keys": ["1", "2"], "skipped_keys": ["3"]})
     tool = Path(__file__).resolve().parent.parent / "tools" / "analyse_runs.py"
@@ -56,6 +56,8 @@ def test_analyse_joins_feedback_to_run(tmp_path):
     assert rep["feedback_joined"] == 1
     assert rep["skips"]["energy"]["very high"] == {"n": 1, "skipped": 1, "rate": 1.0, "enough": False}
     assert rep["skips"]["arc"]["wind_down"]["n"] == 3 and rep["skips"]["arc"]["wind_down"]["skipped"] == 1
+    assert rep["skips"]["shape"]["wave"]["n"] == 3
+    assert rep["skips"]["listenbrainz"]["recommended"]["skipped"] == 1
     assert rep["findings"] == []          # far too little data to conclude anything
     assert rep["schedules"]["Regen"]["unmatched_pct"] == 25
 

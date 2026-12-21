@@ -1007,6 +1007,15 @@ def arc_target(arc: str, pos: float) -> float:
     return 0.5
 
 
+WAVE = 0.12  # zigzag around the arc: consecutive album tracks alternate up and down in energy (arXiv 2408.04383)
+
+
+def wave_target(arc: str, pos: float, position: int, wave: float = 0.0) -> float:
+    """arc_target with every other track a little above and below the line (wave = 0: the plain arc)."""
+    target = arc_target(arc, pos) + (wave if position % 2 else -wave)
+    return min(1.0, max(0.0, target))
+
+
 def energy_rank(values: dict[str, float]) -> dict[str, float]:
     """Each track's energy as a rank within the playlist, 0..1."""
     order = sorted(values, key=lambda k: values[k])

@@ -298,6 +298,7 @@ def generate_playlist_stream(
         track_moods: dict[str, list[str]] = {}
         track_feats: dict[str, dict] = {}
         habit_artists: list[str] = []
+        lb_picked: set[str] = set()   # tracks that got a ListenBrainz recommendation bonus
         scores: dict[str, float] = {}
         arc = audio.arc_for(energy_arc, moment_daypart)
         use_sonic = using_cache and sonic.has_moods()
@@ -373,6 +374,7 @@ def generate_playlist_stream(
                     for key, bonus in lb_recs.bonuses().items():
                         if scores.get(key, 0) > 0:
                             scores[key] += bonus
+                            lb_picked.add(key)
                             recommended += 1
                     pool_info["lb_recommended"] = recommended
                     habit_artists = listening.moment_artists(moment_weekday, moment_daypart)
@@ -602,6 +604,9 @@ def generate_playlist_stream(
             yield fail(message)
             return
 
+        # A/B test (fork addition): half of the scheduled runs get an energy line that zigzags around the arc;
+        # run_insights compares the skips of both shapes
+        wave = not save_to_history and random.random() < 0.5
         if use_sonic:
             yield emit("progress", {"step": "matching", "message": "Ordering tracks so they flow..."})
             vectors = audio.embedding_distances([t.rating_key for t in matched_tracks])
@@ -615,11 +620,11 @@ def generate_playlist_stream(
             keys = [t.rating_key for t in matched_tracks]
             matched_tracks = sonic.order_by_flow(
                 matched_tracks, flow_moods, distances, hoods,
-                emb=vectors, feats=audio.features_for(keys), arc=arc,
+                emb=vectors, feats=audio.features_for(keys), arc=arc, wave=audio.WAVE if wave else 0.0,
             )
         matched_tracks = spread_artists(matched_tracks)
         flow_feats = audio.features_for(t.rating_key for t in matched_tracks)
-        trace.stage("flow", **_flow_summary(matched_tracks, flow_feats, arc))
+        trace.stage("flow", shape="wave" if wave and arc else "smooth", **_flow_summary(matched_tracks, flow_feats, arc))
 
         # Step 7: Generate narrative
         yield emit("progress", {"step": "narrative", "message": "Writing playlist narrative..."})
@@ -739,7 +744,8 @@ def generate_playlist_stream(
             "ok", cost=estimated_cost, tokens=token_count, title=playlist_title,
             tracks=[{"rating_key": t.rating_key, "artist": t.artist, "title": t.title, "year": t.year,
                      "reason": track_reasons.get(t.rating_key, ""),
-                     **{k: (flow_feats.get(t.rating_key) or {}).get(k) for k in ("bpm", "bpm_conf", "camelot", "key_conf", "energy")}}
+                     **{k: (flow_feats.get(t.rating_key) or {}).get(k) for k in ("bpm", "bpm_conf", "camelot", "key_conf", "energy")},
+                     **({"lb": True} if t.rating_key in lb_picked else {})}
                     for t in matched_tracks],
         )
         complete_data["run_id"] = trace.run_id

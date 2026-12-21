@@ -147,3 +147,22 @@ def test_describe():
     assert audio.describe({"bpm": 96.4, "bpm_conf": 0.8, "energy": 0.3, "valence": 0.8}) == "96 bpm, low energy, bright"
     assert audio.describe({"bpm": 96, "bpm_conf": 0.1, "energy": 0.6, "valence": 0.5}) == "mid energy"
     assert audio.describe(None) == ""
+
+
+def test_wave_zigzags_around_the_arc():
+    assert audio.wave_target("steady", 0.5, 0, 0.0) == audio.arc_target("steady", 0.5)
+    assert audio.wave_target("steady", 0.5, 1, 0.12) > audio.arc_target("steady", 0.5)
+    assert audio.wave_target("steady", 0.5, 2, 0.12) < audio.arc_target("steady", 0.5)
+    assert 0.0 <= audio.wave_target("build", 0.0, 0, 0.5) and audio.wave_target("build", 1.0, 1, 0.5) <= 1.0
+
+
+def test_wave_ordering_alternates_energy():
+    tracks = [t(str(i)) for i in range(8)]
+    feats = {str(i): {"energy": i / 7} for i in range(8)}
+    smooth = [feats[x.rating_key]["energy"] for x in sonic.order_by_flow(tracks, {}, feats=feats, arc="steady")]
+    wavy = [feats[x.rating_key]["energy"] for x in sonic.order_by_flow(tracks, {}, feats=feats, arc="steady", wave=0.3)]
+
+    def turns(line):
+        d = [b - a for a, b in zip(line, line[1:])]
+        return sum(1 for x, y in zip(d, d[1:]) if x * y < 0)
+    assert turns(wavy) > turns(smooth)

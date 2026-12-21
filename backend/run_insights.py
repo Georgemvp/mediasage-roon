@@ -86,9 +86,12 @@ def findings(skips: dict[str, dict[str, dict]]) -> list[dict]:
 def finding_text(f: dict) -> str:
     """Dutch one-liner for the weekly push."""
     dims = {"position": "op deze plek in de lijst", "energy": "met deze energie", "tempo": "met dit tempo",
-            "arc": "met deze energieboog", "moment": "in dit dagdeel"}
+            "arc": "met deze energieboog", "moment": "in dit dagdeel", "shape": "met deze energielijn",
+            "listenbrainz": "ListenBrainz-aanbeveling of niet"}
+    groups = {"wave": "golvende energie", "smooth": "vloeiende energie", "recommended": "aanbevolen nummers",
+              "other": "niet-aanbevolen nummers"}
     more = f["skip_rate"] > f["others"]
-    return (f"{f['group']} ({dims.get(f['dimension'], f['dimension'])}) sla je {'vaker' if more else 'minder vaak'} "
+    return (f"{groups.get(f['group'], f['group'])} ({dims.get(f['dimension'], f['dimension'])}) sla je {'vaker' if more else 'minder vaak'} "
             f"over: {round(100 * f['skip_rate'])}% tegen {round(100 * f['others'])}% (n={f['n']}).")
 
 
@@ -146,6 +149,9 @@ def analyse(d: Path, days: int) -> dict:
             dims["arc"][str(flow.get("arc") or ctx.get("arc") or "none")][what] += 1
             dims["moment"][str(ctx.get("daypart") or (run.get("request") or {}).get("moment_daypart") or "none")][what] += 1
             dims["schedule"][str(run.get("schedule") or "?")][what] += 1
+            if flow.get("shape"):
+                dims["shape"][flow["shape"]][what] += 1
+            dims["listenbrainz"]["recommended" if t.get("lb") else "other"][what] += 1
 
     return {
         "days": days, "runs": len(runs), "refreshes": len(refreshes), "feedback": len(feedback),
