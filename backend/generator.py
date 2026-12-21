@@ -13,7 +13,7 @@ from backend.llm_client import get_llm_client
 from backend.models import GenerateResponse, Track
 from backend.plex_client import PlexQueryError
 from backend.config import get_current_media_client
-from backend import audio, dayparts, lb_recs, library_cache, listening, runlog, seasons, sonic, variety, weather
+from backend import audio, dayparts, lb_recs, library_cache, listening, runlog, seasons, sonic, taste, variety, weather
 
 logger = logging.getLogger(__name__)
 
@@ -368,13 +368,17 @@ def generate_playlist_stream(
                     avoid |= leave_out
                     pool_info.update(feedback_scored=len(played), feedback_down=sum(1 for d in played.values() if d < 0),
                                      left_out=len(leave_out))
-                    # A little extra for what sounds like the music you play to the end
-                    taste = list(listening.roon_completed())
-                    if len(taste) >= TASTE_MIN:
-                        taste_bonus = audio.similarity_scores(taste, bonus=TASTE_BONUS)
-                        for key, bonus in taste_bonus.items():
-                            scores[key] = scores.get(key, 0) + bonus
-                        pool_info["taste_seeds"] = len(taste)
+                    # A little extra for what sounds like what you play: a model that learns from every listen
+                    # (backend/taste.py); the old centroid of tracks played to the end when there is no model yet
+                    taste_bonus, taste_info = taste.bonuses(moment_daypart)
+                    pool_info.update(taste_info)
+                    if not taste_bonus:
+                        seeds = list(listening.roon_completed())
+                        if len(seeds) >= TASTE_MIN:
+                            taste_bonus = audio.similarity_scores(seeds, bonus=TASTE_BONUS)
+                            pool_info["taste_seeds"] = len(seeds)
+                    for key, bonus in taste_bonus.items():
+                        scores[key] = scores.get(key, 0) + bonus
                     # What ListenBrainz recommends (collaborative filtering + Weekly Exploration), only where the
                     # track already fits the request
                     lb_recs.refresh()

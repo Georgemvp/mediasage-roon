@@ -564,6 +564,7 @@ class HealthResponse(BaseModel):
     sonic: dict = {}  # fork addition: Plex mood cache status
     audio: dict = {}  # fork addition: audio analyzer features (backend/audio.py)
     listening: dict = {}  # fork addition: ListenBrainz feedback (backend/listening.py)
+    taste: dict = {}  # fork addition: the taste model learned from your listens (backend/taste.py)
 
 
 class ErrorResponse(BaseModel):
