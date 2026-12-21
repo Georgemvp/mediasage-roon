@@ -123,3 +123,24 @@ def test_moment_artists(monkeypatch):
     conn.close()
     assert listening.moment_artists(4, "avond") == ["Otis Redding"]
     assert listening.moment_artists(5, "ochtend") == []
+
+
+def test_fetch_retries_a_broken_body(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from backend import listening
+
+    monkeypatch.setattr(listening.time, "sleep", lambda s: None)
+    monkeypatch.setenv("LISTENBRAINZ_USER", "u")
+    bad, good = MagicMock(status_code=200, headers={}), MagicMock(status_code=200, headers={})
+    bad.json.side_effect = ValueError("Expecting value")
+    good.json.return_value = {"payload": {"listens": [{"listened_at": 1}]}}
+    client = MagicMock()
+    client.get.side_effect = [bad, good]
+    assert listening._fetch(None, client) == [{"listened_at": 1}]
+
+    error, good2 = MagicMock(status_code=500, headers={}), MagicMock(status_code=200, headers={})
+    good2.json.return_value = {"payload": {"listens": []}}
+    client.get.side_effect = [error, good2]
+    assert listening._fetch(None, client) == []
+    error.raise_for_status.assert_not_called()

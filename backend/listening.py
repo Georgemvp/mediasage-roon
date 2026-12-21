@@ -115,14 +115,24 @@ def _fetch(max_ts: int | None, client: httpx.Client) -> list[dict[str, Any]]:
     params: dict[str, Any] = {"count": 100}
     if max_ts:
         params["max_ts"] = max_ts
-    r = client.get(f"{API}/user/{user()}/listens", params=params)
-    if r.status_code == 429:  # rate limited (a first sync reads many pages): wait for the window to reset
-        time.sleep(min(30, int(r.headers.get("X-RateLimit-Reset-In") or 10)))
+    for attempt in range(2):
         r = client.get(f"{API}/user/{user()}/listens", params=params)
-    r.raise_for_status()
-    if int(r.headers.get("X-RateLimit-Remaining") or 10) <= 1:
-        time.sleep(min(30, int(r.headers.get("X-RateLimit-Reset-In") or 5)))
-    return r.json().get("payload", {}).get("listens", [])
+        if r.status_code == 429:  # rate limited (a first sync reads many pages): wait for the window to reset
+            time.sleep(min(30, int(r.headers.get("X-RateLimit-Reset-In") or 10)))
+            r = client.get(f"{API}/user/{user()}/listens", params=params)
+        if r.status_code >= 500 and attempt == 0:  # ListenBrainz has short hiccups; one retry is enough
+            time.sleep(2)
+            continue
+        r.raise_for_status()
+        if int(r.headers.get("X-RateLimit-Remaining") or 10) <= 1:
+            time.sleep(min(30, int(r.headers.get("X-RateLimit-Reset-In") or 5)))
+        try:
+            return r.json().get("payload", {}).get("listens", [])
+        except ValueError:  # now and then a 200 arrives with an empty or cut-off body
+            if attempt:
+                raise
+            time.sleep(2)
+    return []
 
 
 def _library_index(conn) -> dict[Any, Any]:
