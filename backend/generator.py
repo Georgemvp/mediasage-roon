@@ -13,7 +13,7 @@ from backend.llm_client import get_llm_client
 from backend.models import GenerateResponse, Track
 from backend.plex_client import PlexQueryError
 from backend.config import get_current_media_client
-from backend import audio, dayparts, lb_recs, library_cache, listening, runlog, seasons, sonic, taste, variety, weather
+from backend import audio, dayparts, lb_recs, library_cache, listening, runlog, seasons, sonic, taste, variety, weather, widen
 
 logger = logging.getLogger(__name__)
 
@@ -217,6 +217,7 @@ def generate_playlist_stream(
     now=None,
     energy_arc: str = "auto",
     discovery: bool = False,
+    genre_hint: bool = False,
     log_context: dict | None = None,
 ) -> Generator[str, None, None]:
     """Generate a playlist with streaming progress updates.
@@ -236,7 +237,7 @@ def generate_playlist_stream(
             "exclude_artists": exclude_artists or [], "track_count": track_count, "min_rating": min_rating,
             "max_tracks_to_ai": max_tracks_to_ai, "seasonal": seasonal, "use_weather": use_weather,
             "moment_weekday": moment_weekday, "moment_daypart": moment_daypart, "moment_auto": moment_auto,
-            "energy_arc": energy_arc, "avoid": len(avoid_keys or []), "discovery": discovery,
+            "energy_arc": energy_arc, "avoid": len(avoid_keys or []), "discovery": discovery, "genre_hint": genre_hint,
         },
     )
 
@@ -320,6 +321,20 @@ def generate_playlist_stream(
                     pool, info, discovery_text = discovery_mod.restrict(pool, remember=not save_to_history)
                     pool_info.update(info)
                 scores: dict[str, float] = {}
+                if genre_hint and genres and not artists and not seed_track and not discovery \
+                        and len(pool) < widen.TOO_FEW:
+                    yield emit("progress", {"step": "fetching", "message": "Looking beyond the genre tags..."})
+                    everything = [_cached_track_to_model(t) for t in library_cache.get_tracks_by_filters(
+                        genres=[], decades=decades, min_rating=min_rating, exclude_live=exclude_live,
+                        limit=0, artists=[], exclude_artists=exclude_artists, include_untagged=include_untagged,
+                    )]
+                    names, names_response = widen.fitting_artists(llm_client, prompt or "")
+                    if names_response is not None:
+                        mood_calls.append(names_response)
+                    pool_info["tagged"] = len(pool)
+                    scores.update(widen.bonuses({t.rating_key for t in pool}, everything, names))
+                    pool_info["genre_bonus"] = len(scores)
+                    pool = everything
                 if seed_track:
                     wanted_moods = sonic.moods_for([seed_track.rating_key]).get(seed_track.rating_key, [])
                     scores.update(sonic.seed_neighbour_scores(media_client, seed_track.rating_key))

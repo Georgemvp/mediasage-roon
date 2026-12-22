@@ -1489,6 +1489,7 @@ async def generate_playlist_sse(request: GenerateRequest) -> StreamingResponse:
             use_weather=request.use_weather,
             moment_auto=request.moment_auto,
             energy_arc=request.energy_arc,
+            genre_hint=request.genre_hint,
         )
 
     return StreamingResponse(

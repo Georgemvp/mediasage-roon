@@ -171,7 +171,7 @@ class LLMClient:
             entry = CATALOG_BY_ID.get(model)
             if self.provider == "mistral" and entry and entry.effort:
                 kwargs["reasoning_effort"] = effort if effort in ("low", "high", "max") else entry.effort
-                kwargs["max_tokens"] = 16000  # thinking counts towards the limit
+                kwargs["max_tokens"] = 32000  # thinking counts towards the limit; a 25-track mix has used 15,000
         response = self._client.chat.completions.create(
             model=model,
             messages=[

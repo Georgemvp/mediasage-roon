@@ -1064,18 +1064,7 @@ class PlexClient(BaseMediaClient):
                         "duplicates_skipped": 0,
                     }
 
-                # Add new items FIRST, then remove old ones.
-                # This avoids data loss: if addItems fails, old tracks remain.
-                # If removeItems fails, user has duplicates (recoverable) not emptiness.
-                existing_items = playlist.items()
-                playlist.addItems(items)
-                warning = None
-                if existing_items:
-                    try:
-                        playlist.removeItems(existing_items)
-                    except Exception as e:
-                        logger.warning("Failed to remove old items during replace: %s", e)
-                        warning = "Replaced tracks were added but old tracks could not be removed. Playlist may contain duplicates."
+                warning = self._replace_items(playlist, items)
 
             elif mode == "append":
                 warning = None
@@ -1121,6 +1110,43 @@ class PlexClient(BaseMediaClient):
         except Exception as e:
             logger.exception("Failed to update playlist '%s'", playlist_id)
             return {"success": False, "error": str(e)}
+
+    @staticmethod
+    def _replace_items(playlist: Any, items: list[Any]) -> str | None:
+        """Make the playlist hold exactly these items, in this order. Returns a warning, if any.
+
+        Plex keeps a track only once here: adding one that is already in the playlist does nothing, so "add everything,
+        then remove the old items" lost every track that was in both (fork fix). So: add what is missing FIRST (if that
+        fails the old tracks remain), remove what is not wanted, then put them in order."""
+        wanted: dict[Any, Any] = {item.ratingKey: item for item in items}
+        existing = playlist.items()
+        present = {item.ratingKey for item in existing}
+        missing = [item for key, item in wanted.items() if key not in present]
+        if missing:
+            playlist.addItems(missing)
+        warning = None
+        old = [item for item in existing if item.ratingKey not in wanted]
+        if old:
+            try:
+                playlist.removeItems(old)
+            except Exception as e:
+                logger.warning("Failed to remove old items during replace: %s", e)
+                warning = "Replaced tracks were added but old tracks could not be removed. Playlist may contain duplicates."
+        if warning or len(missing) == len(wanted):
+            return warning  # nothing kept: Plex appended them in the right order
+        try:
+            playlist.reload()  # items() is cached and does not know the new ones yet
+            order = list(playlist.items())
+            for i, key in enumerate(wanted):
+                at = next((n for n, item in enumerate(order) if item.ratingKey == key), None)
+                if at is None or at == i:
+                    continue
+                item = order.pop(at)
+                playlist.moveItem(item, after=order[i - 1] if i else None)
+                order.insert(i, item)
+        except Exception as e:
+            logger.warning("Failed to put the playlist in order: %s", e)
+        return None
 
     def _public_url(self) -> str | None:
         """Plex URL as reached from browsers and players (PLEX_PUBLIC_URL), if set.

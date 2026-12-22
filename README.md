@@ -57,6 +57,11 @@
 > it was listened to (`GET /api/schedules/{id}/history`, `/tracks`); `POST /api/feedback` gives a thumbs up
 > (Plex rating 10) or down (never again in that playlist, removed now); `GET /api/listening/week` summarises the
 > week. Refreshed playlists get a cover from their own album art with the moment on it (`backend/covers.py`).
+> `genre_hint: true` on a generate request says the genres were guessed from the prompt. When fewer than 500 tracks carry
+> them, every track in those decades may take part, with a head start for tagged tracks and for artists the AI names
+> (`backend/widen.py`); "melancholic 90s indie" went from 4 tracks to 25. Replacing a playlist keeps the tracks that are
+> in both versions, in the new order (they used to disappear).
+>
 > `PLAYLIST_LANGUAGE` (e.g. `Dutch`) fixes the language of titles, narratives and reasons. With Roon,
 > MediaSage registers as an extension (enable once in Roon: Settings -> Extensions; `ROON_CORE_HOST`,
 > `ROON_CORE_PORT`, `ROON_CONTROL=off`) and `POST /api/roon/play` starts a playlist on a zone.
@@ -720,6 +725,7 @@ Fork additions:
 | `/api/schedules/{id}/cover` | POST | Make the playlist's cover again from its current tracks |
 | `/api/roon` | GET | Roon export folder, extension connection and zones |
 | `/api/roon/play` | POST | Start a playlist on a Roon zone |
+| `/api/roon/playlist?title=` | GET | The track titles Roon has for a playlist right now (read-only, no zone involved) |
 | `/api/library/stats/cached` | GET | Genre/decade statistics from the local cache (no Plex round-trip) |
 | `/api/external-art` | GET | Proxy external album art (Cover Art Archive) |
 

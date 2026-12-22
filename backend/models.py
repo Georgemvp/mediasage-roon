@@ -313,6 +313,7 @@ class GenerateRequest(BaseModel):
     moment_title: bool = True  # fork: with moment_auto, scheduled runs rename the playlist "<name> · Vrijdagavond"
     # fork: energy over the playlist (backend/audio.py); auto = by daypart for moment playlists, else none
     energy_arc: Literal["auto", "none", "build", "wind_down", "peak", "high", "steady"] = "auto"
+    genre_hint: bool = False  # fork: the genres were guessed from the prompt, so they may be widened (backend/widen.py)
     discovery: bool = False  # fork: the weekly discovery mix, from a sound corner rarely played (backend/discovery.py)
 
     @model_validator(mode="after")

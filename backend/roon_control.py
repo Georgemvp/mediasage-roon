@@ -123,13 +123,25 @@ def play_playlist(zone_id: str, title: str, shuffle: bool = False) -> None:
 BROWSE_PAGE = 100
 
 
-def _load_all(api: Any, session: str, count: int) -> list[dict[str, Any]]:
+_READ = {"hierarchy": "playlists", "multi_session_key": "mediasage-read"}
+_read_lock = threading.Lock()
+
+
+def _browse(api: Any, opts: dict[str, Any]) -> int:
+    """Open a level; returns how many items it has. Roon answers with a bare string when it refuses."""
+    answer = api.browse_browse({**_READ, **opts})
+    if not isinstance(answer, dict):
+        raise RuntimeError(f"Roon did not answer ({answer})")
+    return (answer.get("list") or {}).get("count") or 0
+
+
+def _load_all(api: Any, count: int) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     while len(items) < count:
-        page = (api.browse_load({"hierarchy": "playlists", "multi_session_key": session, "offset": len(items),
-                                 "count": BROWSE_PAGE}) or {}).get("items") or []
+        page = api.browse_load({**_READ, "offset": len(items), "count": BROWSE_PAGE})
+        page = page.get("items") if isinstance(page, dict) else None
         if not page:
-            break
+            raise RuntimeError("Roon did not give the whole list")
         items += page
     return items
 
@@ -142,14 +154,11 @@ def playlist_titles(title: str) -> list[str] | None:
     api = _state.get("api")
     if not api or _state["status"] != "connected":
         raise RuntimeError(status()["hint"] or "Roon is not connected")
-    session = "mediasage-read"
-    top = api.browse_browse({"hierarchy": "playlists", "multi_session_key": session, "pop_all": True}) or {}
-    found = next((i for i in _load_all(api, session, (top.get("list") or {}).get("count") or 0)
-                  if i.get("title") == title and i.get("hint") == "list"), None)
-    if not found:
-        return None
-    opened = api.browse_browse({"hierarchy": "playlists", "multi_session_key": session,
-                                "item_key": found["item_key"]}) or {}
-    items = _load_all(api, session, (opened.get("list") or {}).get("count") or 0)
+    with _read_lock:  # one browse session: two readers at once would walk each other's list
+        top = _browse(api, {"pop_all": True})
+        found = next((i for i in _load_all(api, top) if i.get("title") == title and i.get("hint") == "list"), None)
+        if not found:
+            return None
+        items = _load_all(api, _browse(api, {"item_key": found["item_key"]}))
     # The first entry is the button that plays the whole list; it has no artist line
     return [i.get("title") or "" for i in items if i.get("subtitle")]

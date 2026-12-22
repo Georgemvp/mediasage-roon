@@ -74,6 +74,7 @@ def write_playlist(name: str, tracks: list[dict[str, Any]]) -> dict[str, Any]:
     try:
         text, count = build_m3u8(name, tracks, folder)
         if not count:
+            logger.warning("Roon playlist '%s' not written: no track file paths", name)
             return {"written": False, "error": "no track file paths available"}
         target = Path(folder) / f"{safe_filename(name)}.m3u8"
         target.parent.mkdir(parents=True, exist_ok=True)
