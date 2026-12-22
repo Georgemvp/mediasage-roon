@@ -28,3 +28,16 @@ def test_failing_ai_is_not_fatal():
     llm = MagicMock()
     llm.parse_json_response.return_value = {"no": "list"}
     assert widen.fitting_artists(llm, "indie")[0] == []
+
+
+def test_named_artists_join_a_big_enough_pool(monkeypatch):
+    monkeypatch.setattr(widen, "TOO_FEW", 2)
+    everything = [track("1", "Abba"), track("2", "Boney M."), track("3", "Sparklehorse")]
+    pool, found = widen.widen(everything[:2], everything, ["Sparklehorse"])
+    assert ([t.rating_key for t in pool], set(found)) == (["1", "2", "3"], {"3"})
+
+
+def test_everything_joins_when_hardly_anything_is_tagged():
+    everything = [track("1", "Abba"), track("2", "Boney M.")]
+    pool, found = widen.widen(everything[:1], everything, [])
+    assert (len(pool), set(found)) == (2, {"1"})

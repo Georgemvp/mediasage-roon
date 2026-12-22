@@ -108,6 +108,23 @@ def recent_song_keys(pool: list[Any], recent: list[dict]) -> set[str]:
     return out
 
 
+MEMORY_DAYS = 14          # a playlist does not repeat its own songs for this long, when there is enough else
+
+
+def songs_to_skip(pool: list[Any], recent: list[dict], schedule_id: str | None, avoid: set[str], needed: int,
+                  fresh_hours: float = 36) -> set[str]:
+    """Songs not to offer again: what this same playlist (or, without a schedule, any earlier request) had in the
+    last MEMORY_DAYS, and what every playlist had in the last hours. In a pool too small for that only the latter,
+    or nothing."""
+    today = [t for t in recent if (t.get("hours_ago") or 0) <= fresh_hours]
+    own = [t for t in recent if t.get("schedule_id") == schedule_id]
+    for songs in (today + own, today):
+        skip = recent_song_keys(pool, songs) - avoid
+        if len(pool) - len(avoid) - len(skip) >= needed:
+            return skip
+    return set()
+
+
 def artist_penalties(pool: list[Any], recent: list[dict], fresh_hours: float = 36) -> dict[str, float]:
     """Score penalty per rating key for artists recent playlists already used (counted per playlist; one older
     than `fresh_hours` weighs half). It outweighs the habit bonus once an artist has just had a turn, so the

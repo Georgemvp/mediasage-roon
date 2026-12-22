@@ -57,9 +57,17 @@
 > it was listened to (`GET /api/schedules/{id}/history`, `/tracks`); `POST /api/feedback` gives a thumbs up
 > (Plex rating 10) or down (never again in that playlist, removed now); `GET /api/listening/week` summarises the
 > week. Refreshed playlists get a cover from their own album art with the moment on it (`backend/covers.py`).
-> `genre_hint: true` on a generate request says the genres were guessed from the prompt. When fewer than 500 tracks carry
-> them, every track in those decades may take part, with a head start for tagged tracks and for artists the AI names
-> (`backend/widen.py`); "melancholic 90s indie" went from 4 tracks to 25. Replacing a playlist keeps the tracks that are
+> `genre_hint: true` on a generate request says the genres were guessed from the prompt. The AI then also names artists that
+> fit; their tracks always join the pool with a head start, and when fewer than 500 tracks carry the guessed genres every
+> track in those decades may take part (`backend/widen.py`). In a blind comparison (three to five requests, three rounds,
+> judged by a larger model) this scored 92 against 82 for the genre filter alone. One track per artist, up to three by an
+> artist the request names.
+>
+> **No repeats:** a playlist does not get its own songs again for 14 days (`variety.songs_to_skip`), nor anything you heard
+> in the last 14 days or any playlist had in the last 36 hours, as long as the pool can spare them. A smaller candidate list
+> (800 instead of 2000) was neither clearly faster nor more varied, so 2000 stays. Run-log lines with `"test": true` do not count.
+>
+> Replacing a playlist keeps the tracks that are
 > in both versions, in the new order (they used to disappear).
 >
 > To adjust a playlist, pass `keep_keys` (tracks that stay) and `leave_out_keys` (tracks that must not come back).

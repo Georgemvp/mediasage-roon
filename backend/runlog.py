@@ -93,16 +93,17 @@ def recent_tracks(hours: float = 36, now: datetime | None = None) -> list[dict[s
     playlist of the same day (on 2026-12-20 one song was in all three)."""
     cutoff = (now or datetime.now(timezone.utc)) - timedelta(hours=hours)
     out: list[dict[str, Any]] = []
-    for rec in read("runs", limit=200):
+    for rec in read("runs", limit=1000):
         try:
             at = datetime.fromisoformat(rec.get("at", ""))
         except ValueError:
             continue
         if at < cutoff:
             break
-        if rec.get("outcome") == "ok":
+        if rec.get("outcome") == "ok" and not rec.get("test"):  # "test": a trial, nobody heard it
             out += [{"rating_key": str(t.get("rating_key") or ""), "artist": t.get("artist"), "title": t.get("title"),
-                     "run": rec.get("run_id"), "schedule": rec.get("schedule"), "title_run": rec.get("title"),
+                     "run": rec.get("run_id"), "schedule": rec.get("schedule"),
+                     "schedule_id": rec.get("schedule_id"), "title_run": rec.get("title"),
                      "hours_ago": ((now or datetime.now(timezone.utc)) - at).total_seconds() / 3600}
                     for t in rec.get("tracks") or []]
     return out

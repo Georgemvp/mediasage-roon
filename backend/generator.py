@@ -6,7 +6,9 @@ import os
 import random
 import re
 import time
+from collections import Counter
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 from backend.llm_client import get_llm_client
@@ -187,6 +189,7 @@ def _get_tracks_from_cache_or_plex(
 HABIT_BONUS = 0.4    # artists you often play at this moment (was 0.75: the same ones came back every daypart)
 TASTE_MIN = 8        # tracks played to the end before their sound counts as taste
 TASTE_BONUS = 0.4    # at most; the mood match (1 per mood, model bonus) stays leading
+NAMED_ARTIST_MAX = 3   # tracks by an artist the request itself names; others get one
 RECENT_HOURS = 36   # tracks any playlist got this recently are left out of the next ones
 
 
@@ -310,8 +313,19 @@ def generate_playlist_stream(
         trace.stage("context", day=day.isoformat(), weekday=moment_weekday, daypart=moment_daypart, moment=moment_text, weather=weather_text, season=season_text,
                     arc=arc, using_cache=using_cache, sonic=use_sonic)
         pool_info: dict = {}
+        ask = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ask")  # two short questions, while the pool loads
         try:
             if use_sonic:
+                names_answer = moods_answer = None
+                if genre_hint and not artists and not seed_track and not discovery:
+                    names_answer = ask.submit(widen.fitting_artists, llm_client, prompt or "")
+                if not seed_track:
+                    request_text = " ".join(filter(None, [
+                        prompt, additional_notes,
+                        ", ".join(a for a in (refinement_answers or []) if a),
+                        moment_text, weather_text, season_text,
+                    ]))
+                    moods_answer = ask.submit(sonic.choose_moods, llm_client, request_text, sonic.mood_vocabulary())
                 pool = [_cached_track_to_model(t) for t in library_cache.get_tracks_by_filters(
                     genres=genres, decades=decades, min_rating=min_rating, exclude_live=exclude_live,
                     limit=0, artists=artists, exclude_artists=exclude_artists, include_untagged=include_untagged,
@@ -323,31 +337,25 @@ def generate_playlist_stream(
                     pool, info, discovery_text = discovery_mod.restrict(pool, remember=not save_to_history)
                     pool_info.update(info)
                 scores: dict[str, float] = {}
-                if genre_hint and genres and not artists and not seed_track and not discovery \
-                        and len(pool) < widen.TOO_FEW:
-                    yield emit("progress", {"step": "fetching", "message": "Looking beyond the genre tags..."})
+                if names_answer:
+                    yield emit("progress", {"step": "fetching", "message": "Thinking of artists that fit..."})
                     everything = [_cached_track_to_model(t) for t in library_cache.get_tracks_by_filters(
                         genres=[], decades=decades, min_rating=min_rating, exclude_live=exclude_live,
                         limit=0, artists=[], exclude_artists=exclude_artists, include_untagged=include_untagged,
-                    )]
-                    names, names_response = widen.fitting_artists(llm_client, prompt or "")
+                    )] if genres else pool
+                    names, names_response = names_answer.result()
                     if names_response is not None:
                         mood_calls.append(names_response)
                     pool_info["tagged"] = len(pool)
-                    scores.update(widen.bonuses({t.rating_key for t in pool}, everything, names))
-                    pool_info["genre_bonus"] = len(scores)
-                    pool = everything
+                    pool, fitting = widen.widen(pool, everything, names)
+                    scores.update(fitting)
+                    pool_info.update(artists_named=len(names), genre_bonus=len(fitting))
                 if seed_track:
                     wanted_moods = sonic.moods_for([seed_track.rating_key]).get(seed_track.rating_key, [])
                     scores.update(sonic.seed_neighbour_scores(media_client, seed_track.rating_key))
                 else:
                     yield emit("progress", {"step": "fetching", "message": "Matching your request to moods..."})
-                    request_text = " ".join(filter(None, [
-                        prompt, additional_notes,
-                        ", ".join(a for a in (refinement_answers or []) if a),
-                        moment_text, weather_text, season_text,
-                    ]))
-                    wanted_moods, mood_response = sonic.choose_moods(llm_client, request_text, sonic.mood_vocabulary())
+                    wanted_moods, mood_response = moods_answer.result()
                     if mood_response is not None:
                         mood_calls.append(mood_response)
                 mood_hits = sonic.mood_scores(wanted_moods)
@@ -427,13 +435,13 @@ def generate_playlist_stream(
                 # What the other playlists already played today: not again, in any version (unless asked for by
                 # artist, or the pool is too small to spare them); their artists count a little less
                 if not artists:
-                    recent_runs = runlog.recent_tracks(variety.ARTIST_DAYS * 24)
-                    today = [t for t in recent_runs if t["hours_ago"] <= RECENT_HOURS]
-                    recent = variety.recent_song_keys(pool, today) - avoid
-                    if recent and len(pool) - len(avoid) - len(recent) >= 2 * min(limit, len(pool)) // 3:
-                        avoid |= recent
-                        pool_info["recent_avoided"] = len(recent)
-                    penalties = variety.artist_penalties(pool, recent_runs, RECENT_HOURS)
+                    recent_runs = runlog.recent_tracks(variety.MEMORY_DAYS * 24)
+                    recent = variety.songs_to_skip(pool, recent_runs, (log_context or {}).get("schedule_id"), avoid,
+                                                   2 * min(limit, len(pool)) // 3, RECENT_HOURS)
+                    avoid |= recent
+                    pool_info["recent_avoided"] = len(recent)
+                    penalties = variety.artist_penalties(
+                        pool, [t for t in recent_runs if t["hours_ago"] <= variety.ARTIST_DAYS * 24], RECENT_HOURS)
                     for key, p in penalties.items():
                         scores[key] = scores.get(key, 0) + p
                     pool_info["artist_penalised"] = len(penalties)
@@ -469,6 +477,8 @@ def generate_playlist_stream(
         except PlexQueryError as e:
             yield fail(f"Plex server error: {e}")
             return
+        finally:
+            ask.shutdown(wait=False)
 
         logger.info("Got %d tracks", len(filtered_tracks))
         trace.stage("pool", candidates=len(filtered_tracks), **pool_info)
@@ -544,9 +554,12 @@ def generate_playlist_stream(
                 "Artists the listener often plays at this moment (a hint, not a rule): " + ", ".join(habit_artists))
 
         # Scheduled mixes (no artists asked for): one track per artist, so a mix isn't half a few names
-        one_per_artist = not save_to_history and not artists
+        # A free request too, except for artists it names itself ("in the style of Dire Straits")
+        one_per_artist = not artists and (not save_to_history or genre_hint)
+        named_in_prompt = f" {audio.norm_artist(prompt or '')} " if genre_hint else ""
         if one_per_artist:
-            generation_parts.append("Pick at most one track per artist.")
+            generation_parts.append("Pick at most one track per artist" + (
+                f", or up to {NAMED_ARTIST_MAX} by an artist the request names." if genre_hint else "."))
 
         kept = [_cached_track_to_model(t) for t in library_cache.get_tracks_by_keys(keep_keys or [])][:track_count - 1]
         if kept:
@@ -596,13 +609,13 @@ def generate_playlist_stream(
 
         unmatched: list[str] = []
         duplicates = by_number = 0
-        used_artists: set[str] = set()
+        used_artists: Counter = Counter()
         artist_spares: list[tuple[Track, str]] = []  # second tracks by an artist, used only if picks run short
         for track in kept:
             matched_tracks.append(track)
             used_keys.add(track.rating_key)
             used_songs.add(song_key(track))
-            used_artists.add(audio.primary_artist(track.artist))
+            used_artists[audio.primary_artist(track.artist)] += 1
         for selection in track_selections:
             if len(matched_tracks) >= track_count:
                 break
@@ -616,12 +629,13 @@ def generate_playlist_stream(
                 duplicates += 1
                 continue
             artist_key = audio.primary_artist(track.artist)
-            if one_per_artist and artist_key in used_artists:
+            allowed = NAMED_ARTIST_MAX if artist_key and f" {artist_key} " in named_in_prompt else 1
+            if one_per_artist and used_artists[artist_key] >= allowed:
                 artist_spares.append((track, selection.get("reason") or ""))
                 used_songs.add(song)
                 used_keys.add(track.rating_key)
                 continue
-            used_artists.add(artist_key)
+            used_artists[artist_key] += 1
             used_songs.add(song)
             matched_tracks.append(track)
             used_keys.add(track.rating_key)

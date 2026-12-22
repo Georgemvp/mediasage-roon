@@ -36,7 +36,7 @@ API = "https://api.listenbrainz.org/1"
 FIRST_SYNC_DAYS = 180
 SYNC_EVERY_S = 10 * 60
 MAX_PAGES = 40
-RECENT_DAYS = 3          # tracks played this recently stay out of new playlists
+RECENT_DAYS = 14         # tracks played this recently stay out of new playlists (was 3: the same songs kept coming back)
 SKIP_CUT = 0.5           # next track started before this share of the duration -> cut off
 
 _lock = threading.Lock()
@@ -551,14 +551,17 @@ def feedback() -> tuple[dict[str, float], set[str]]:
         p, s = plays.get(key, 0), skips.get(key, 0)
         if s >= 2 and s > p:
             leave_out.add(key)
-        scores[key] = 0.3 * min(p, 4) - 1.0 * s
+        scores[key] = PLAYED_BONUS * min(p, 4) - 1.0 * s
     # Played to the end in Roon: a stronger yes than a scrobble (which only needs half the track)
     for key, n in roon_completed().items():
         scores[key] = scores.get(key, 0) + COMPLETED_BONUS * min(n, 3)
     return scores, leave_out
 
 
-COMPLETED_BONUS = 0.2
+# Small on purpose: at 0.3 almost half of every mix was a song heard before (17% of the library is). What you like is
+# in the taste model, by sound; these only tip the balance between equals.
+PLAYED_BONUS = 0.1
+COMPLETED_BONUS = 0.1
 PLAYS_DAYS = 365         # plays older than this say little about now (the history goes back to 2013)
 TASTE_DAYS = 60
 

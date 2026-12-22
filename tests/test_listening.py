@@ -100,12 +100,12 @@ def test_report_on_shuffle_does_not_guess_skips():
 
 
 def test_feedback_leaves_out_recent_and_often_skipped():
-    listens((10 * 86400, "old", 200), (10 * 86400 + 500, "old", 200), (3600, "recent", 200))
+    listens((20 * 86400, "old", 200), (20 * 86400 + 500, "old", 200), (3600, "recent", 200), (10 * 86400, "lately", 200))
     listening.record_report("s1", "2026-01-01", {"skipped_keys": ["bad"], "heard": 1})
     listening.record_report("s1", "2026-01-02", {"skipped_keys": ["bad"], "heard": 1})
     scores, leave_out = listening.feedback()
     assert scores["old"] > 0 and scores["bad"] < 0
-    assert {"recent", "bad"} <= leave_out and "old" not in leave_out
+    assert {"recent", "lately", "bad"} <= leave_out and "old" not in leave_out
     assert listening.previous_reports()["s1"] == {"heard": 1}
 
 
@@ -167,4 +167,4 @@ def test_backfill_fetches_the_history_before_the_oldest_listen(monkeypatch):
     assert listening.backfill()["skipped"] == "done"          # reached the first listen: never again
     # Old plays do not count as "played lately" for the per-track bonus
     scores, _ = listening.feedback()
-    assert scores.get("1", 0) == pytest.approx(0.3)
+    assert scores.get("1", 0) == pytest.approx(listening.PLAYED_BONUS)

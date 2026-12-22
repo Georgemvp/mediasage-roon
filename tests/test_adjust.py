@@ -85,3 +85,22 @@ def test_history_adds_roon_plays_that_were_not_scrobbled():
     out = listening.recent(now=110000)
     assert [r["title"] for r in out["recent"]] == ["T2", "T1"]
     assert (out["artists"][0]["plays"], out["artists"][0]["album_key"]) == (2, "91")
+
+
+def test_one_track_per_artist_except_the_ones_you_name(monkeypatch):
+    pool = [Track(rating_key=f"{a}{n}", title=f"{a} song {n}", artist=a, album="X", duration_ms=1)
+            for a in ("Dire Straits", "Camel") for n in range(5)]
+    pool += [Track(rating_key=f"o{n}", title=f"T{n}", artist=f"Other {n}", album="X", duration_ms=1) for n in range(6)]
+    monkeypatch.setattr(generator, "NARRATIVE_RETRY_DELAY", 0)
+    monkeypatch.setattr(generator, "_get_tracks_from_cache_or_plex", lambda *a, **k: pool)
+    monkeypatch.setattr(generator, "generate_narrative", lambda *a: ("T", "n"))
+    llm = MagicMock()
+    llm.generate.return_value = MagicMock(input_tokens=1, output_tokens=1, total_tokens=2, estimated_cost=lambda: 0)
+    llm.parse_json_response.return_value = [{"artist": t.artist, "title": t.title} for t in pool]
+    monkeypatch.setattr(generator, "get_llm_client", lambda: llm)
+    monkeypatch.setattr(generator, "get_current_media_client", lambda: MagicMock())
+    chunks = list(generator.generate_playlist_stream(prompt="In de sfeer van Dire Straits", genres=[], decades=[],
+                                                     track_count=10, genre_hint=True))
+    artists = [t["artist"] for c in chunks if c.startswith("event: tracks")
+               for t in json.loads(c.partition("data: ")[2])["batch"]]
+    assert (artists.count("Dire Straits"), artists.count("Camel"), len(artists)) == (3, 1, 10)

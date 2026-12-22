@@ -1,8 +1,9 @@
 """Fork addition: genres guessed from a prompt are a preference, not a gate.
 
 Genre tags in a real library are patchy: "melancholic indie from the 90s" became the tags Alternative and Indie Pop, which
-10 of 70,000 tracks carry, and the playlist had 4 tracks. When too few tracks have the guessed genres, everything
-in those years may take part; tracks with the tag, and artists the AI thinks fit the request, get a head start."""
+10 of 70,000 tracks carry, and the playlist had 4 tracks; "in the style of Radiohead" became 150 tags, Gabber included.
+So the AI also names artists that fit the request: their tracks always take part and get a head start. When too few
+tracks have the guessed genres, everything in those years may take part."""
 
 import logging
 from typing import Any
@@ -29,6 +30,16 @@ def fitting_artists(llm_client: Any, prompt: str) -> tuple[list[str], Any]:
     if not isinstance(names, list):
         return [], response
     return [n for n in names if isinstance(n, str) and n.strip()][:150], response
+
+
+def widen(pool: list[Any], everything: list[Any], names: list[str]) -> tuple[list[Any], dict[str, float]]:
+    """(pool, bonus per track). Enough tagged tracks: those plus everything by the named artists, whatever its tag.
+    Too few: everything, with the tag counting as a preference."""
+    if len(pool) >= TOO_FEW:
+        found = bonuses(set(), everything, names)
+        have = {t.rating_key for t in pool}
+        return pool + [t for t in everything if t.rating_key in found and t.rating_key not in have], found
+    return everything, bonuses({t.rating_key for t in pool}, everything, names)
 
 
 def bonuses(tagged: set[str], tracks: list[Any], names: list[str]) -> dict[str, float]:
