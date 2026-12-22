@@ -118,3 +118,38 @@ def play_playlist(zone_id: str, title: str, shuffle: bool = False) -> None:
     # A playlist's action list starts with "Play Now"; "Shuffle" is one of the others
     if not api.play_media(zone_id, ["Playlists", title], "Shuffle" if shuffle else None):
         raise RuntimeError(f"Roon did not find the playlist '{title}' (is it imported from the playlist folder?)")
+
+
+BROWSE_PAGE = 100
+
+
+def _load_all(api: Any, session: str, count: int) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    while len(items) < count:
+        page = (api.browse_load({"hierarchy": "playlists", "multi_session_key": session, "offset": len(items),
+                                 "count": BROWSE_PAGE}) or {}).get("items") or []
+        if not page:
+            break
+        items += page
+    return items
+
+
+def playlist_titles(title: str) -> list[str] | None:
+    """The track titles Roon has for a playlist right now; None when it does not know the playlist.
+
+    Roon reads a changed M3U8 a moment after it was written, and playing before that starts the previous contents.
+    Read-only: the browse session has no zone and only opens the playlist itself, never an action in it."""
+    api = _state.get("api")
+    if not api or _state["status"] != "connected":
+        raise RuntimeError(status()["hint"] or "Roon is not connected")
+    session = "mediasage-read"
+    top = api.browse_browse({"hierarchy": "playlists", "multi_session_key": session, "pop_all": True}) or {}
+    found = next((i for i in _load_all(api, session, (top.get("list") or {}).get("count") or 0)
+                  if i.get("title") == title and i.get("hint") == "list"), None)
+    if not found:
+        return None
+    opened = api.browse_browse({"hierarchy": "playlists", "multi_session_key": session,
+                                "item_key": found["item_key"]}) or {}
+    items = _load_all(api, session, (opened.get("list") or {}).get("count") or 0)
+    # The first entry is the button that plays the whole list; it has no artist line
+    return [i.get("title") or "" for i in items if i.get("subtitle")]

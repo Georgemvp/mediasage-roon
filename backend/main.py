@@ -1154,6 +1154,16 @@ async def roon_state() -> dict:
     return roon_control.status()
 
 
+@app.get("/api/roon/playlist")
+async def roon_playlist(title: str) -> dict:
+    """Fork addition: what Roon has in a playlist right now (read-only), to know when a new version has arrived."""
+    try:
+        titles = await asyncio.to_thread(roon_control.playlist_titles, title)
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return {"found": titles is not None, "titles": titles or []}
+
+
 @app.post("/api/roon/play")
 async def roon_play(request: RoonPlayRequest) -> dict:
     """Fork addition: play a generated playlist on a Roon zone."""
