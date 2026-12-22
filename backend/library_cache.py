@@ -336,6 +336,20 @@ def set_user_rating(rating_key: str, rating: int | None) -> None:
         conn.close()
 
 
+def get_tracks_by_keys(keys: list[str]) -> list[dict[str, Any]]:
+    """Fork addition: cached tracks by rating key, in the order asked for; unknown keys are left out."""
+    keys = list(dict.fromkeys(keys))[:900]
+    if not keys:
+        return []
+    conn = ensure_db_initialized()
+    try:
+        rows = conn.execute(f"SELECT * FROM tracks WHERE rating_key IN ({','.join('?' * len(keys))})", keys).fetchall()
+    finally:
+        conn.close()
+    found = {row["rating_key"]: {**dict(row), "genres": json.loads(row["genres"] or "[]")} for row in rows}
+    return [found[k] for k in keys if k in found]
+
+
 def user_ratings(keys: list[str]) -> dict[str, int]:
     """Fork addition: user ratings (0-10) of these tracks; unrated ones are left out."""
     out: dict[str, int] = {}

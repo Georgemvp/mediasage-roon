@@ -177,7 +177,7 @@ EDITABLE_REQUEST_FIELDS = (
     "use_weather", "moment_auto", "moment_title", "energy_arc",
 )
 # Request fields that only steer the scheduler, not the generation
-_NOT_FOR_GENERATION = {"seed_track", "moment_title"}
+_NOT_FOR_GENERATION = {"keep_keys", "leave_out_keys", "seed_track", "moment_title"}
 _MOMENT_SUFFIX = re.compile(r"\s·\s\S+(?:ochtend|middag|avond|nacht)$", re.IGNORECASE)
 
 

@@ -1086,9 +1086,7 @@ async def schedule_tracks(schedule_id: str) -> dict:
         f = feats.get(key) or {}
         tracks.append({
             "rating_key": key, "reason": reasons.get(key, ""),
-            "bpm": round(f["bpm"]) if f.get("bpm") and (f.get("bpm_conf") or 0) >= audio.BPM_CONFIDENT else None,
-            "camelot": f.get("camelot") if audio.key_sure(f) else None,
-            "energy": round(f["energy"], 2) if f.get("energy") is not None else None,
+            **_sound(f),
             "heard": key in heard, "skipped": key in skipped, "banned": key in banned,
             "favourite": (ratings.get(key) or 0) >= 8,
         })
@@ -1097,6 +1095,34 @@ async def schedule_tracks(schedule_id: str) -> dict:
     if last:  # the arc that was actually used (auto resolves per daypart)
         arc = next((st.get("arc") for st in last[0].get("stages", []) if st.get("stage") == "flow"), arc) or "none"
     return {"tracks": tracks, "arc": arc}
+
+
+@app.get("/api/listening/ideas")
+async def listening_ideas() -> dict:
+    """Fork addition: artists to suggest a playlist from: usual at this moment, lately on repeat, and long not heard."""
+    return await asyncio.to_thread(listening.ideas)
+
+
+@app.get("/api/listening/recent")
+async def listening_recent() -> dict:
+    """Fork addition: last heard tracks and artists of the month (ListenBrainz + Roon; Plex plays do not count)."""
+    return await asyncio.to_thread(listening.recent)
+
+
+@app.get("/api/tracks/sound")
+async def tracks_sound(keys: str = Query(..., max_length=4000)) -> dict:
+    """Fork addition: tempo, key and energy per track (comma-separated rating keys)."""
+    wanted = [k for k in keys.split(",") if k.isdigit()][:200]
+    feats = await asyncio.to_thread(audio.features_for, wanted)
+    return {"tracks": {k: _sound(f) for k, f in feats.items()}}
+
+
+def _sound(f: dict) -> dict:
+    return {
+        "bpm": round(f["bpm"]) if f.get("bpm") and (f.get("bpm_conf") or 0) >= audio.BPM_CONFIDENT else None,
+        "camelot": f.get("camelot") if audio.key_sure(f) else None,
+        "energy": round(f["energy"], 2) if f.get("energy") is not None else None,
+    }
 
 
 @app.get("/api/listening/week")
@@ -1152,6 +1178,12 @@ class RoonPlayRequest(BaseModel):
 async def roon_state() -> dict:
     """Fork addition: Roon connection (as extension) and its zones."""
     return roon_control.status()
+
+
+@app.get("/api/roon/now")
+async def roon_now() -> dict:
+    """Fork addition: what the zones are playing, matched to the library (for artwork and "more like this")."""
+    return {"zones": await asyncio.to_thread(roon_control.now_playing)}
 
 
 @app.get("/api/roon/playlist")
@@ -1490,6 +1522,8 @@ async def generate_playlist_sse(request: GenerateRequest) -> StreamingResponse:
             moment_auto=request.moment_auto,
             energy_arc=request.energy_arc,
             genre_hint=request.genre_hint,
+            keep_keys=request.keep_keys,
+            leave_out_keys=request.leave_out_keys,
         )
 
     return StreamingResponse(

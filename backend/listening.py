@@ -589,6 +589,113 @@ def moment_artists(weekday: int | None, daypart: str | None, days: int = 120, li
     return [a for a, n in counts.most_common(limit) if n >= 3]
 
 
+def library_track(artist: str, title: str) -> dict[str, str] | None:
+    """The library track a Roon title is, with its album (for the artwork)."""
+    conn = _conn()
+    try:
+        # Roon joins artists with " / "; the library has the first one
+        index = _library_index(conn)
+        key = match_key(index, artist, title) or match_key(index, artist.split(" / ")[0], title)
+        row = key and conn.execute("SELECT parent_rating_key FROM tracks WHERE rating_key = ?", (key,)).fetchone()
+        return {"rating_key": key, "album_key": row[0]} if row else None
+    finally:
+        conn.close()
+
+
+SAME_LISTEN = 20 * 60  # a Roon play and a scrobble of the same track this close together are one listen
+
+
+def history(since: int = 0, until: int | None = None) -> list[tuple[int, str | None, str, str]]:
+    """(time, rating_key, artist, title) from ListenBrainz plus what Roon played that never got scrobbled."""
+    until = until or 2**40
+    out = [(ts, rk, artist, title) for ts, rk, _, artist, title in _listens(since, until)]
+    times: dict[str, list[int]] = {}
+    for ts, _, _, title in out:
+        times.setdefault(audio.norm_title(title), []).append(ts)
+    conn = _conn()
+    try:
+        rows = conn.execute("SELECT started_at, rating_key, artist, title FROM roon_plays WHERE started_at > ? AND "
+                            "started_at <= ? AND outcome IN ('completed', 'heard')", (since, until)).fetchall()
+    except sqlite3.Error:  # Roon control is off: no such table
+        rows = []
+    finally:
+        conn.close()
+    for ts, rk, artist, title in rows:
+        if not any(abs(ts - t) < SAME_LISTEN for t in times.get(audio.norm_title(title), [])):
+            out.append((int(ts), rk, artist, title))
+    return sorted(out, key=lambda r: r[0])
+
+
+def recent(count: int = 24, days: int = 30, now: int | None = None) -> dict[str, Any]:
+    """The last tracks you heard and your artists of the last `days`, with the album of each for the artwork."""
+    now = now or int(time.time())
+    heard = history(now - days * 86400, now)
+    conn = _conn()
+    try:
+        keys = list({rk for _, rk, _, _ in heard if rk})
+        albums: dict[str, str] = {}
+        for i in range(0, len(keys), 900):
+            part = keys[i:i + 900]
+            albums.update(conn.execute(
+                f"SELECT rating_key, parent_rating_key FROM tracks WHERE rating_key IN ({','.join('?' * len(part))})", part))
+    finally:
+        conn.close()
+    artists: dict[str, dict[str, Any]] = {}
+    for _, rk, artist, _ in heard:
+        a = artists.setdefault(audio.primary_artist(artist), {"artist": artist, "plays": 0, "album_key": None})
+        a["plays"] += 1
+        a["album_key"] = albums.get(rk) or a["album_key"]
+    last, seen = [], set()
+    for ts, rk, artist, title in reversed(heard):
+        same = (audio.primary_artist(artist), audio.norm_title(title))
+        if same not in seen:
+            seen.add(same)
+            last.append({"at": ts, "artist": artist, "title": title, "rating_key": rk, "album_key": albums.get(rk)})
+        if len(last) >= count:
+            break
+    return {"days": days, "listens": len(heard), "recent": last,
+            "artists": sorted(artists.values(), key=lambda a: -a["plays"])[:12]}
+
+
+IDEA_DAYS = 14        # "lately"
+MISSED_DAYS = 120     # not heard for this long...
+MISSED_LISTENS = 8    # ...while played at least this often before
+
+
+def ideas(now: datetime | None = None) -> dict[str, list[str]]:
+    """Artists to suggest a playlist from. Each artist appears once, in the first list that has it."""
+    if not enabled():
+        return {"moment": [], "lately": [], "missed": []}
+    from backend import dayparts
+
+    tz = _tz()
+    now = now or datetime.now(tz)
+    moment = dayparts.at(now)
+    end = int(now.timestamp())
+    at_moment, lately, before, last = Counter(), Counter(), Counter(), {}
+    for ts, _, artist, _ in history(0, end):
+        if not artist or audio.norm_artist(artist) == audio.norm_artist("Various Artists"):
+            continue
+        last[artist] = ts
+        if ts > end - IDEA_DAYS * 86400:
+            lately[artist] += 1
+        elif ts <= end - MISSED_DAYS * 86400:
+            before[artist] += 1
+        if ts > end - MISSED_DAYS * 86400 and dayparts.at(datetime.fromtimestamp(ts, tz)) == moment:
+            at_moment[artist] += 1
+    lists = {
+        "moment": [a for a, n in at_moment.most_common(20) if n >= 3],
+        "lately": [a for a, n in lately.most_common(20) if n >= 3],
+        "missed": [a for a, n in before.most_common(200) if n >= MISSED_LISTENS and last[a] <= end - MISSED_DAYS * 86400],
+    }
+    seen: set[str] = set()
+    out = {}
+    for name, artists in lists.items():
+        out[name] = [a for a in artists if a not in seen][:8]
+        seen.update(out[name])
+    return out
+
+
 def status() -> dict[str, Any]:
     if not enabled():
         return {"enabled": False}

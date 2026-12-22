@@ -314,6 +314,8 @@ class GenerateRequest(BaseModel):
     # fork: energy over the playlist (backend/audio.py); auto = by daypart for moment playlists, else none
     energy_arc: Literal["auto", "none", "build", "wind_down", "peak", "high", "steady"] = "auto"
     genre_hint: bool = False  # fork: the genres were guessed from the prompt, so they may be widened (backend/widen.py)
+    keep_keys: list[str] = Field([], max_length=100)  # fork: tracks that stay when a playlist is adjusted
+    leave_out_keys: list[str] = Field([], max_length=500)  # fork: tracks the user took out of it
     discovery: bool = False  # fork: the weekly discovery mix, from a sound corner rarely played (backend/discovery.py)
 
     @model_validator(mode="after")

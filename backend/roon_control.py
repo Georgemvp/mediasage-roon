@@ -98,6 +98,34 @@ def zones() -> list[dict[str, Any]]:
     return sorted(out, key=lambda z: z["name"].lower())
 
 
+_matched: dict[tuple[str, str], dict[str, str] | None] = {}
+
+
+def now_playing() -> list[dict[str, Any]]:
+    """Zones with a track loaded: what, how far, and the library track it is (None when it is not in there)."""
+    from backend import listening
+
+    api = _state.get("api")
+    if not api or _state["status"] != "connected":
+        return []
+    out = []
+    for zone_id, z in (api.zones or {}).items():
+        now = z.get("now_playing") or {}
+        lines = now.get("three_line") or {}
+        title, artist = lines.get("line1") or "", lines.get("line2") or ""
+        if not title:
+            continue
+        if (artist, title) not in _matched:
+            if len(_matched) > 500:
+                _matched.clear()
+            _matched[(artist, title)] = listening.library_track(artist, title)
+        out.append({"zone_id": zone_id, "zone": z.get("display_name") or "?", "state": z.get("state") or "",
+                    "title": title, "artist": artist, "album": lines.get("line3") or "",
+                    "length": now.get("length"), "position": now.get("seek_position"),
+                    **(_matched[(artist, title)] or {"rating_key": None, "album_key": None})})
+    return sorted(out, key=lambda z: (z["state"] != "playing", z["zone"].lower()))
+
+
 def status() -> dict[str, Any]:
     hints = {
         "waiting": "Enable 'MediaSage' once in Roon: Settings -> Extensions.",

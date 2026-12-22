@@ -218,6 +218,8 @@ def generate_playlist_stream(
     energy_arc: str = "auto",
     discovery: bool = False,
     genre_hint: bool = False,
+    keep_keys: list[str] | None = None,
+    leave_out_keys: list[str] | None = None,
     log_context: dict | None = None,
 ) -> Generator[str, None, None]:
     """Generate a playlist with streaming progress updates.
@@ -373,6 +375,9 @@ def generate_playlist_stream(
                     if (t.user_rating or 0) >= 8:
                         scores[t.rating_key] = scores.get(t.rating_key, 0) + (1.0 if t.user_rating >= 9 else 0.75)
                 # What was played / skipped (ListenBrainz), and what is usually played at this moment
+                # Taken out by the user: gone for good, unlike `avoid`, which a small pool may fall back on
+                gone = set(leave_out_keys or []) - set(keep_keys or [])
+                pool = [t for t in pool if t.rating_key not in gone]
                 avoid = set(avoid_keys or [])
                 try:
                     listening.sync()
@@ -543,7 +548,13 @@ def generate_playlist_stream(
         if one_per_artist:
             generation_parts.append("Pick at most one track per artist.")
 
-        wanted_picks = track_count + max(3, round(track_count * 0.2))
+        kept = [_cached_track_to_model(t) for t in library_cache.get_tracks_by_keys(keep_keys or [])][:track_count - 1]
+        if kept:
+            generation_parts.append(
+                "The listener keeps these tracks from the previous version. Do not pick them again; choose the rest so "
+                "it fits the request and sits well next to them:\n"
+                + "\n".join(f"- {t.artist} - {t.title}" for t in kept))
+        wanted_picks = track_count - len(kept) + max(3, round(track_count * 0.2))
         generation_parts.append(
             f"\nSelect {wanted_picks} tracks from this list, best first (the last few are spares in case a pick "
             f"cannot be used). Only tracks from this list exist in the library:\n{track_list}")
@@ -587,6 +598,11 @@ def generate_playlist_stream(
         duplicates = by_number = 0
         used_artists: set[str] = set()
         artist_spares: list[tuple[Track, str]] = []  # second tracks by an artist, used only if picks run short
+        for track in kept:
+            matched_tracks.append(track)
+            used_keys.add(track.rating_key)
+            used_songs.add(song_key(track))
+            used_artists.add(audio.primary_artist(track.artist))
         for selection in track_selections:
             if len(matched_tracks) >= track_count:
                 break

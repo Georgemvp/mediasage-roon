@@ -62,6 +62,8 @@
 > (`backend/widen.py`); "melancholic 90s indie" went from 4 tracks to 25. Replacing a playlist keeps the tracks that are
 > in both versions, in the new order (they used to disappear).
 >
+> To adjust a playlist, pass `keep_keys` (tracks that stay) and `leave_out_keys` (tracks that must not come back).
+>
 > `PLAYLIST_LANGUAGE` (e.g. `Dutch`) fixes the language of titles, narratives and reasons. With Roon,
 > MediaSage registers as an extension (enable once in Roon: Settings -> Extensions; `ROON_CORE_HOST`,
 > `ROON_CORE_PORT`, `ROON_CONTROL=off`) and `POST /api/roon/play` starts a playlist on a zone.
@@ -725,6 +727,10 @@ Fork additions:
 | `/api/schedules/{id}/cover` | POST | Make the playlist's cover again from its current tracks |
 | `/api/roon` | GET | Roon export folder, extension connection and zones |
 | `/api/roon/play` | POST | Start a playlist on a Roon zone |
+| `/api/roon/now` | GET | What the zones are playing, matched to the library |
+| `/api/listening/ideas` | GET | Artists to suggest: usual at this moment, lately on repeat, long not heard |
+| `/api/listening/recent` | GET | Last heard tracks and artists of the month (ListenBrainz + Roon, never Plex plays) |
+| `/api/tracks/sound?keys=` | GET | Tempo, key and energy per track |
 | `/api/roon/playlist?title=` | GET | The track titles Roon has for a playlist right now (read-only, no zone involved) |
 | `/api/library/stats/cached` | GET | Genre/decade statistics from the local cache (no Plex round-trip) |
 | `/api/external-art` | GET | Proxy external album art (Cover Art Archive) |
