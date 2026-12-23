@@ -114,7 +114,9 @@ def observe(zone_id: str, zone: dict[str, Any], now: float | None = None) -> Non
         cur = _zones.get(zone_id)
         if cur and cur["ident"] != ident:
             try:
-                _finish(name, cur)
+                # Never seen playing: a track left paused since before a restart. It was logged again after every one.
+                if cur["heard"]:
+                    _finish(name, cur)
             except Exception as e:
                 logger.warning("Roon play not recorded: %s", e)
             cur = None
@@ -126,7 +128,7 @@ def observe(zone_id: str, zone: dict[str, Any], now: float | None = None) -> Non
             # Joined mid-track (a restart): the track started `seek` seconds ago
             cur = _zones[zone_id] = {"ident": ident, "title": ident[0], "artist": ident[1], "album": ident[2],
                                      "length": ident[3], "started": now - float(seek or 0), "max_seek": 0.0,
-                                     "playing": playing}
+                                     "playing": playing, "heard": playing}
         if seek is not None:
             cur["max_seek"] = max(cur["max_seek"], float(seek))
         # While playing, Roon reports the position in zones_seek_changed, which roonapi stores on the ZONE
@@ -137,6 +139,7 @@ def observe(zone_id: str, zone: dict[str, Any], now: float | None = None) -> Non
         if zseek is not None and float(zseek) <= now - cur["started"] + 5:
             cur["max_seek"] = max(cur["max_seek"], float(zseek))
         cur["playing"] = playing
+        cur["heard"] = cur["heard"] or playing
         settings = zone.get("settings") or {}
         cur["shuffle"], cur["auto_radio"] = settings.get("shuffle"), settings.get("auto_radio")
 

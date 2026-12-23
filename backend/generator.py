@@ -386,6 +386,11 @@ def generate_playlist_stream(
                 # Taken out by the user: gone for good, unlike `avoid`, which a small pool may fall back on
                 gone = set(leave_out_keys or []) - set(keep_keys or [])
                 pool = [t for t in pool if t.rating_key not in gone]
+                if audio.wants_no_vocals(prompt):
+                    quiet = audio.without_vocals(t.rating_key for t in pool)
+                    if len(quiet) >= 4 * track_count:
+                        pool = [t for t in pool if t.rating_key in quiet]
+                        pool_info["instrumental_only"] = len(pool)
                 avoid = set(avoid_keys or [])
                 try:
                     listening.sync()

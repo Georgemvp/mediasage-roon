@@ -114,11 +114,14 @@ MEMORY_DAYS = 14          # a playlist does not repeat its own songs for this lo
 def songs_to_skip(pool: list[Any], recent: list[dict], schedule_id: str | None, avoid: set[str], needed: int,
                   fresh_hours: float = 36) -> set[str]:
     """Songs not to offer again: what this same playlist (or, without a schedule, any earlier request) had in the
-    last MEMORY_DAYS, and what every playlist had in the last hours. In a pool too small for that only the latter,
-    or nothing."""
+    last MEMORY_DAYS, and what every playlist had in the last hours; for a schedule every playlist counts for
+    MEMORY_DAYS. In a pool too small for that a shorter memory, or none."""
     today = [t for t in recent if (t.get("hours_ago") or 0) <= fresh_hours]
     own = [t for t in recent if t.get("schedule_id") == schedule_id]
-    for songs in (today + own, today):
+    # A schedule leaves out what ANY playlist had in those days: with several mixes a day the same song otherwise
+    # came back in the next one after 36 hours. A request someone types may use songs from mixes nobody played.
+    steps = ([recent] if schedule_id else []) + [today + own, today]
+    for songs in steps:
         skip = recent_song_keys(pool, songs) - avoid
         if len(pool) - len(avoid) - len(skip) >= needed:
             return skip

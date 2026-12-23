@@ -1066,6 +1066,23 @@ def energy_rank(values: dict[str, float]) -> dict[str, float]:
 # =============================================================================
 
 
+# Measured 2026-12-23: Paul Desmond and Einaudi score 0.56-0.90, Nat King Cole, Queen and Dylan below 0.5
+INSTRUMENTAL = 0.55
+INSTRUMENTAL_SURE = 0.7
+_NO_VOCALS = re.compile(r"\b(?:zonder (?:zang|vocalen|vocals|stem(?:men)?|gezang)|geen (?:zang|vocalen|vocals|gezang)|"
+                        r"instrumenta(?:al|le|l)|no (?:vocals|singing|voices)|without (?:vocals|singing|voices))\b", re.I)
+_NOT_THAT = re.compile(r"\b(?:niet|not|geen|no|non)[ -]+(?:te |too )?instrumenta(?:al|le|l)\b", re.I)
+
+
+def wants_no_vocals(prompt: str | None) -> bool:
+    return bool(prompt) and bool(_NO_VOCALS.search(_NOT_THAT.sub(" ", prompt)))
+
+
+def without_vocals(keys: Iterable[str]) -> set[str]:
+    """The keys of these tracks that measure as instrumental."""
+    return {k for k, f in features_for(keys).items() if (f.get("instrumental") or 0) >= INSTRUMENTAL}
+
+
 def describe(f: dict | None) -> str:
     if not f:
         return ""
@@ -1080,6 +1097,6 @@ def describe(f: dict | None) -> str:
         parts.append("dark" if v < 0.3 else "bright")
     if (f.get("acoustic") or 0) > 0.75:
         parts.append("acoustic")
-    if (f.get("instrumental") or 0) > 0.8:
+    if (f.get("instrumental") or 0) >= INSTRUMENTAL_SURE:
         parts.append("instrumental")
     return ", ".join(parts)

@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -665,6 +666,16 @@ MISSED_DAYS = 120     # not heard for this long...
 MISSED_LISTENS = 8    # ...while played at least this often before
 
 
+_JOINED = re.compile(r"\s*(?:&|;|,|/|\bfeat\.?|\bwith\b|\ben\b)\s*", re.I)
+
+
+def _lead_artist(name: str, known: set[str]) -> str:
+    """"Ben Folds & Rupert Gregson-Williams" -> "Ben Folds": a credit of artists who each are in the library on their
+    own. A group stays whole: nobody in the library is called just "Wind" or "Garfunkel"."""
+    parts = [p for p in _JOINED.split(name) if p]
+    return parts[0] if len(parts) > 1 and all(audio.norm_artist(p) in known for p in parts) else name
+
+
 def ideas(now: datetime | None = None) -> dict[str, list[str]]:
     """Artists to suggest a playlist from. Each artist appears once, in the first list that has it."""
     if not enabled():
@@ -675,10 +686,12 @@ def ideas(now: datetime | None = None) -> dict[str, list[str]]:
     now = now or datetime.now(tz)
     moment = dayparts.at(now)
     end = int(now.timestamp())
+    known = {audio.norm_artist(a) for a in library_cache.get_artist_names()}
     at_moment, lately, before, last = Counter(), Counter(), Counter(), {}
     for ts, _, artist, _ in history(0, end):
         if not artist or audio.norm_artist(artist) == audio.norm_artist("Various Artists"):
             continue
+        artist = _lead_artist(artist, known)
         last[artist] = ts
         if ts > end - IDEA_DAYS * 86400:
             lately[artist] += 1

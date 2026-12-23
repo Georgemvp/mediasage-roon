@@ -63,7 +63,11 @@
 > judged by a larger model) this scored 92 against 82 for the genre filter alone. One track per artist, up to three by an
 > artist the request names.
 >
-> **No repeats:** a playlist does not get its own songs again for 14 days (`variety.songs_to_skip`), nor anything you heard
+> **No vocals:** "zonder zang", "instrumentaal" or "no vocals" in a request keeps only tracks that measure as instrumental
+> (0.55 or more; Paul Desmond scores 0.56-0.85, Nat King Cole and Queen stay below 0.5).
+>
+> **No repeats:** a playlist does not get its own songs again for 14 days, a scheduled one not those of any other playlist
+> either (`variety.songs_to_skip`), nor anything you heard
 > in the last 14 days or any playlist had in the last 36 hours, as long as the pool can spare them. A smaller candidate list
 > (800 instead of 2000) was neither clearly faster nor more varied, so 2000 stays. Run-log lines with `"test": true` do not count.
 >
