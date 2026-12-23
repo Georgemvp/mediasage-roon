@@ -128,6 +128,7 @@ def _write_features(conn, rows: dict[str, dict[str, Any]], tags: list[tuple[str,
     import; with Essentia publishing a new measurement every few hours that stalled the whole container."""
     cols = ",".join(_SCALAR_COLUMNS)
     old = {r[0]: tuple(r)[1:] for r in conn.execute(f"SELECT rating_key, {cols}, emb_hash FROM audio_features")}
+    stored = {r[0] for r in conn.execute("SELECT rating_key FROM audio_features WHERE embedding IS NOT NULL")}
     inserts, scalar_updates, emb_updates, hash_backfill = [], [], [], []
     for rk, r in rows.items():
         h = _emb_hash(r["embedding"])
@@ -135,6 +136,9 @@ def _write_features(conn, rows: dict[str, dict[str, Any]], tags: list[tuple[str,
         prev = old.get(rk)
         if prev is None:
             inserts.append(tuple(r[c] for c in _FEATURE_COLUMNS) + (h,))
+        elif h is not None and rk not in stored:
+            # A hash without its vector: the backfill below used to note the hash of a vector it never stored
+            emb_updates.append(scalars + (r["embedding"], h, rk))
         elif prev[-1] is None and h is not None:
             # rows from before emb_hash existed: the vector came from the same analyzer file, so only note its hash
             hash_backfill.append(scalars + (h, rk))
@@ -203,6 +207,31 @@ def _best(cands: list[tuple], album: str, duration_s: float | None) -> tuple:
         return score
 
     return min(cands, key=cost)
+
+
+SAME_LENGTH_S = 2.0        # two files of one recording differ less than this
+VECTOR_LENGTH_S = 4.0      # a vector may come from another copy of the same song this close in length
+LONG_TITLE = 20            # letters and digits: a title this long is not shared by accident
+
+
+def _with_vector(best: tuple, cands: list[tuple], duration_s: float | None) -> bytes | None:
+    """The sound vector of the best match, or of another copy of the same recording when that row has none (rows of
+    files that were moved keep an older, unusable vector, and won on their album name)."""
+    if best[14] is not None:
+        return best[14]
+    length = duration_s or best[1]
+    close = [c for c in cands if c[14] is not None and length and c[1] and abs(c[1] - length) <= VECTOR_LENGTH_S]
+    return min(close, key=lambda c: abs(c[1] - length))[14] if close else None
+
+
+def _by_title(cands: list[tuple], title: str, album: str, duration_s: float | None) -> list[tuple]:
+    """Same title, artist written differently: Plex names the album artist ("London Philharmonic Orchestra"), the
+    file the composer or soloist. Only the same length counts, on the same album or with a telling title."""
+    if not duration_s:
+        return []
+    alb = _alnum(album or "")
+    return [c for c in cands if c[1] and abs(c[1] - duration_s) <= SAME_LENGTH_S
+            and (len(title) >= LONG_TITLE or (alb and _alnum(c[0] or "") == alb))]
 
 
 # =============================================================================
@@ -539,11 +568,14 @@ def import_features(force: bool = False) -> dict[str, Any]:
         extra = ", ".join(c if c in have else f"NULL AS {c}" for c in ("arousal", "deezer_bpm", "mbid", "match_key",
                                                                          "key_conf", "key_model"))
         index: dict[tuple[str, str], list[tuple]] = {}
+        titles: dict[str, list[tuple]] = {}
         for row in s.execute(f"""SELECT album, duration, bpm, bpm_conf, camelot, energy, valence, dance, acoustic,
                                         instrumental, loudness, popularity, tags, moods, embedding, artist, title,
                                         {extra}
                                  FROM features"""):
             t = norm_title(row[16])
+            if t:
+                titles.setdefault(t, []).append(row)
             for a in {norm_artist(row[15]), primary_artist(row[15])}:
                 if a and t:
                     index.setdefault((a, t), []).append(row)
@@ -555,10 +587,16 @@ def import_features(force: bool = False) -> dict[str, Any]:
         embeddings: dict[str, bytes] = {}
         cues: dict[str, tuple] = {}
         arousal: dict[str, float] = {}
+        by_title = 0
         for rk, artist, title, album, duration_ms in library:
             t = norm_title(title)
             cands = index.get((norm_artist(artist), t)) or index.get((primary_artist(artist), t))
-            c = _best(cands, album, duration_ms / 1000 if duration_ms else None) if cands else None
+            length = duration_ms / 1000 if duration_ms else None
+            if not cands:
+                cands = _by_title(titles.get(t, []), t, album, length)
+                by_title += bool(cands)
+            c = _best(cands, album, length) if cands else None
+            vector = _with_vector(c, cands, length) if c else None
             k = checks.get(rk)
             if c is None and k is None:
                 continue
@@ -572,7 +610,7 @@ def import_features(force: bool = False) -> dict[str, Any]:
                 "rating_key": rk, "bpm": bpm, "bpm_conf": bpm_conf, "camelot": key, "energy": None,
                 "valence": c[6] if c else None, "dance": c[7] if c else None, "acoustic": c[8] if c else None,
                 "instrumental": c[9] if c else None, "loudness": c[10] if c else None,
-                "popularity": c[11] if c else None, "embedding": c[14] if c else None, "key_conf": key_conf,
+                "popularity": c[11] if c else None, "embedding": vector, "key_conf": key_conf,
                 "bpm_source": bpm_src, "key_source": key_src, "energy_source": None, "mbid": c[19] if c else None,
             }
             if c and c[20]:
@@ -581,8 +619,8 @@ def import_features(force: bool = False) -> dict[str, Any]:
                 if bpm_ok or key_ok:
                     overrides[c[20]] = [round(bpm, 2) if bpm_ok else None, round(bpm_conf, 2) if bpm_ok else None,
                                         key if key_ok else None, round(key_conf, 2) if key_ok else None]
-            if c and c[14]:
-                embeddings[rk] = c[14]
+            if vector:
+                embeddings[rk] = vector
             if k:
                 cues[rk] = tuple(k.get(n) for n in CUE_NAMES)
             if c and (c[17] if c[17] is not None else c[5]) is not None:
@@ -606,7 +644,7 @@ def import_features(force: bool = False) -> dict[str, Any]:
             r["energy"], r["energy_source"] = (round(e, 3) if e is not None else None), energy_src.get(rk)
         quality["calibration"] = write_calibration(energy_head, valence_head, overrides, emb_model)
         quality.update(
-            essentia_checked=len(checks), analyzer_matched=sum(1 for r in rows.values() if r["valence"] is not None),
+            matched_by_title=by_title, essentia_checked=len(checks), analyzer_matched=sum(1 for r in rows.values() if r["valence"] is not None),
             bpm_sources=_count(r["bpm_source"] for r in rows.values()),
             bpm_confident=sum(1 for r in rows.values() if r["bpm_conf"] >= BPM_CONFIDENT),
             key_confident=sum(1 for r in rows.values() if r["key_conf"] >= KEY_CONFIDENT),
