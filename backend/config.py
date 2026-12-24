@@ -2,8 +2,11 @@
 
 import logging
 import os
+import tempfile
+import threading
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from dotenv import load_dotenv
@@ -17,8 +20,19 @@ logger = logging.getLogger(__name__)
 # Load .env file (if it exists) - env vars take priority
 load_dotenv()
 
-# User config file path (for UI-saved settings)
-USER_CONFIG_PATH = Path("data/config.user.yaml")
+# User config file path (for UI-saved settings) — anchored to repo data/ dir, not CWD
+USER_CONFIG_PATH = Path(__file__).resolve().parent.parent / "data" / "config.user.yaml"
+_config_write_lock = threading.Lock()
+
+
+def local_tz() -> ZoneInfo:
+    """Shared local timezone from TZ env var (default Europe/Amsterdam)."""
+    name = (os.environ.get("TZ") or "Europe/Amsterdam").strip()
+    try:
+        return ZoneInfo(name)
+    except ZoneInfoNotFoundError:
+        logger.warning("Unknown TZ %r, falling back to UTC", name)
+        return ZoneInfo("UTC")
 
 
 def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -102,33 +116,59 @@ class ConfigSaveError(Exception):
     pass
 
 
-def save_user_config(updates: dict[str, Any]) -> None:
-    """Save user configuration to config.user.yaml.
+def save_user_config(updates: dict[str, Any], allow_clear: bool = False) -> None:
+    """Save user configuration to config.user.yaml atomically.
 
-    Only saves non-empty values. Preserves existing user config.
+    Preserves existing user config. When allow_clear=True, explicit empty strings
+    remove the key from the saved YAML instead of being ignored.
 
     Raises:
         ConfigSaveError: If file cannot be written (permissions, disk full, etc.)
     """
-    existing = load_user_yaml_config()
-    merged = deep_merge(existing, updates)
-    cleaned = remove_empty_values(merged)
+    with _config_write_lock:
+        existing = load_user_yaml_config()
+        merged = deep_merge(existing, updates)
+        cleaned = remove_empty_values(merged) if not allow_clear else _strip_empty_or_none(merged)
+        tmp_path: Path | None = None
+        try:
+            USER_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=str(USER_CONFIG_PATH.parent),
+                prefix=".config.user.", suffix=".tmp", delete=False,
+            ) as tmp:
+                yaml.dump(cleaned, tmp, default_flow_style=False)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                tmp_path = Path(tmp.name)
+            os.replace(tmp_path, USER_CONFIG_PATH)
+        except PermissionError:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+            raise ConfigSaveError(
+                f"Permission denied writing to {USER_CONFIG_PATH}. "
+                "Check that the data directory is writable. "
+                "For Docker, ensure the volume is mounted with correct permissions "
+                "(e.g., user directive or chown to UID 1000)."
+            )
+        except OSError as e:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+            raise ConfigSaveError(
+                f"Failed to save configuration to {USER_CONFIG_PATH}: {e}. "
+                "Check disk space and directory permissions."
+            )
 
-    try:
-        with open(USER_CONFIG_PATH, "w") as f:
-            yaml.dump(cleaned, f, default_flow_style=False)
-    except PermissionError:
-        raise ConfigSaveError(
-            f"Permission denied writing to {USER_CONFIG_PATH}. "
-            "Check that the data directory is writable. "
-            "For Docker, ensure the volume is mounted with correct permissions "
-            "(e.g., user directive or chown to UID 1000)."
-        )
-    except OSError as e:
-        raise ConfigSaveError(
-            f"Failed to save configuration to {USER_CONFIG_PATH}: {e}. "
-            "Check disk space and directory permissions."
-        )
+
+def _strip_empty_or_none(d: dict[str, Any]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for k, v in d.items():
+        if isinstance(v, dict):
+            nested = _strip_empty_or_none(v)
+            if nested:
+                result[k] = nested
+        elif v not in (None, ""):
+            result[k] = v
+    return result
 
 
 def get_env_or_yaml(

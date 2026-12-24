@@ -28,12 +28,18 @@ logger = logging.getLogger(__name__)
 
 REFRESH_S = 24 * 3600
 CF_COUNT = 1000
-CF_BONUS = 0.35          # for the best collaborative-filtering recommendation; scaled down with its score
-EXPLORE_BONUS = 0.5      # Weekly Exploration: new to you and picked for you
+CF_BONUS = 0.85          # strong enough to matter against rank_pool's tie-break jitter
+EXPLORE_BONUS = 1.1      # Weekly Exploration: new to you and picked for you
 _lock = threading.Lock()
 
 
+_ensured_dbs: set[str] = set()
+
+
 def _ensure(conn) -> None:
+    key = str(library_cache.DB_PATH)
+    if key in _ensured_dbs:
+        return
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS lb_recommendations (
             rating_key TEXT NOT NULL,
@@ -49,6 +55,7 @@ def _ensure(conn) -> None:
             error TEXT
         );
     """)
+    _ensured_dbs.add(key)
 
 
 def _conn():
@@ -57,18 +64,43 @@ def _conn():
     return conn
 
 
+def _parse_reset_in(header_val: str | None, default: float = 5.0) -> float:
+    try:
+        return max(1.0, min(60.0, float(header_val)))
+    except (TypeError, ValueError):
+        return default
+
+
 def _get(client: httpx.Client, path: str, **params) -> dict[str, Any]:
-    for attempt in range(2):
-        r = client.get(f"{listening.API}{path}", params=params)
+    for attempt in range(3):
+        try:
+            r = client.get(f"{listening.API}{path}", params=params)
+        except (httpx.TimeoutException, httpx.TransportError):
+            if attempt == 2:
+                raise
+            time.sleep(min(10.0, (2 ** attempt) * 1.5))
+            continue
         if r.status_code == 204:          # no recommendations computed (yet)
             return {}
-        if r.status_code >= 500 and attempt == 0:
-            time.sleep(2)
+        if r.status_code == 429 and attempt < 2:
+            time.sleep(_parse_reset_in(r.headers.get("X-RateLimit-Reset-In"), 10.0))
+            continue
+        if r.status_code >= 500 and attempt < 2:
+            time.sleep(min(10.0, (2 ** attempt) * 1.5))
             continue
         r.raise_for_status()
-        if int(r.headers.get("X-RateLimit-Remaining") or 10) <= 1:
-            time.sleep(min(30, int(r.headers.get("X-RateLimit-Reset-In") or 5)))
-        return r.json()
+        try:
+            rem = float(r.headers.get("X-RateLimit-Remaining") or 10)
+        except (TypeError, ValueError):
+            rem = 10.0
+        if rem <= 1:
+            time.sleep(_parse_reset_in(r.headers.get("X-RateLimit-Reset-In"), 5.0))
+        try:
+            return r.json()
+        except ValueError:
+            if attempt == 2:
+                raise
+            time.sleep(min(10.0, (2 ** attempt) * 1.5))
     return {}
 
 
@@ -191,6 +223,15 @@ def refresh(force: bool = False, data: dict[str, Any] | None = None) -> dict[str
         return {"success": False, "error": str(e)}
     finally:
         _lock.release()
+
+
+def has_fetched() -> bool:
+    conn = _conn()
+    try:
+        row = conn.execute("SELECT fetched_at FROM lb_recommendations_state WHERE id = 1").fetchone()
+        return bool(row and row[0])
+    finally:
+        conn.close()
 
 
 def bonuses() -> dict[str, float]:

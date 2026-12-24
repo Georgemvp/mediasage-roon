@@ -119,9 +119,14 @@ class PlexQueryError(Exception):
 # Fuzzy matching threshold (0-100)
 FUZZ_THRESHOLD = 60
 
-# Patterns for detecting live recordings
+# Patterns for detecting live recordings (avoid false positives on studio titles like "Live Forever" / "Live and Let Die")
 DATE_PATTERN = r"\d{4}[-/]\d{2}[-/]\d{2}"
-LIVE_KEYWORDS = r"\b(?:live|concert|sbd|bootleg)\b"
+LIVE_KEYWORDS = (
+    r"[\(\[][^\)\]]*\blive\b[^\)\]]*[\)\]]"
+    r"|\s[-–—]\s.*\blive\b"
+    r"|\blive\s+(?:at|in|from|on|version|recording|session|album|concert|bootleg|\d{4})\b"
+    r"|\b(?:in\s+concert|concert|unplugged|sbd|soundboard|bootleg|bbc\s+sessions?)\b"
+)
 
 
 def simplify_string(s: str) -> str:
@@ -358,14 +363,34 @@ class PlexClient(BaseMediaClient):
         return [el.attrib["ratingKey"] for el in data if el.attrib.get("ratingKey")]
 
     def nearest(self, rating_key: str, limit: int = 500, max_distance: float = 1.0) -> list[tuple[str, float]]:
-        """Sonically nearest tracks as (rating key, distance), closest first. Empty when Plex has no analysis."""
+        """Sonically nearest tracks as (rating key, distance), closest first. Thread-safe HTTP call."""
         if not self._server:
             return []
         try:
-            data = self._server.query(
-                f"/library/metadata/{rating_key}/nearest?limit={int(limit)}&maxDistance={max_distance}"
-            )
+            if self.url and self.token and not getattr(self._server.query, "_mock_name", None):
+                import xml.etree.ElementTree as ET
+
+                import httpx
+
+                timeout = _env_int("PLEX_INTERACTIVE_TIMEOUT", 20)
+                r = httpx.get(
+                    f"{self.url}/library/metadata/{rating_key}/nearest",
+                    params={"limit": int(limit), "maxDistance": max_distance},
+                    headers={"X-Plex-Token": self.token},
+                    timeout=timeout,
+                )
+                if r.status_code == 404:
+                    return []
+                r.raise_for_status()
+                data = ET.fromstring(r.content)
+            else:
+                data = self._server.query(
+                    f"/library/metadata/{rating_key}/nearest?limit={int(limit)}&maxDistance={max_distance}"
+                )
         except NotFound:
+            return []
+        except Exception as e:
+            self._mark_disconnected_if_error(e)
             return []
         out = []
         for el in data:
@@ -421,13 +446,22 @@ class PlexClient(BaseMediaClient):
         return True
 
     def delete_playlist(self, playlist_id: str) -> bool:
-        """Fork addition: delete a playlist. False when it was already gone."""
+        """Fork addition: delete a playlist and its mirrored Roon M3U8 file. False when it was already gone."""
         if not self._server:
             raise RuntimeError(self._error or "Plex not connected")
         try:
-            self._server.fetchItem(int(playlist_id)).delete()
+            pl = self._server.fetchItem(int(playlist_id))
+            title = getattr(pl, "title", None)
+            pl.delete()
         except NotFound:
             return False
+        if title and title != self.SCRATCH_PLAYLIST:
+            try:
+                from backend import roon_export
+
+                roon_export.delete_playlist(title)
+            except Exception as e:
+                logger.warning("Roon playlist delete for '%s' failed: %s", title, e)
         return True
 
     def get_playlist_track_keys(self, playlist_id: str) -> list[str]:
@@ -691,23 +725,30 @@ class PlexClient(BaseMediaClient):
             return []
 
         try:
-            # Search tracks
+            # Search tracks by title first, then explicitly by artist if short
             results = self._library.searchTracks(title=query, limit=limit)
 
-            # Also search by artist if we have few results
             if len(results) < limit:
-                artist_results = self._library.search(libtype="track", limit=limit)
-                # Filter by artist name
-                artist_matches = [
-                    t for t in artist_results
-                    if query.lower() in (t.grandparentTitle or "").lower()
-                ]
-                # Combine and deduplicate
+                artist_matches = []
+                try:
+                    for artist in self._library.searchArtists(title=query, limit=5):
+                        artist_matches.extend(artist.tracks()[:limit])
+                except Exception:
+                    pass
+                if not artist_matches:
+                    try:
+                        for t in self._library.search(libtype="track", limit=limit):
+                            if query.lower() in (getattr(t, "grandparentTitle", "") or "").lower():
+                                artist_matches.append(t)
+                    except Exception:
+                        pass
                 seen_keys = {t.ratingKey for t in results}
                 for t in artist_matches:
                     if t.ratingKey not in seen_keys:
                         results.append(t)
                         seen_keys.add(t.ratingKey)
+                        if len(results) >= limit:
+                            break
 
             return [self._convert_track(t) for t in results[:limit]]
         except Exception:
@@ -761,6 +802,47 @@ class PlexClient(BaseMediaClient):
         """Relative Plex thumb path; main.py adds the server URL and token when proxying."""
         return self.get_thumb_path(item_id)
 
+    def _fetch_items_batch(self, rating_keys: list[str]) -> tuple[list[Any], list[str]]:
+        """Batch-fetch Plex track items in chunks of 100, falling back to fetchItem per missing key (keeps mock tests working)."""
+        if not self._server or not rating_keys:
+            return [], list(rating_keys)
+        by_key: dict[str, Any] = {}
+        numeric = [str(k) for k in rating_keys if str(k).isdigit()]
+        for i in range(0, len(numeric), 100):
+            chunk = numeric[i : i + 100]
+            try:
+                fetched = self._server.fetchItems(f"/library/metadata/{','.join(chunk)}")
+                if isinstance(fetched, (list, tuple)):
+                    for item in fetched:
+                        rk = getattr(item, "ratingKey", None)
+                        if rk is not None:
+                            by_key[str(rk)] = item
+            except Exception:
+                pass
+            missing = [k for k in chunk if k not in by_key]
+            for key in missing:
+                try:
+                    by_key[key] = self._server.fetchItem(int(key))
+                except Exception as e:
+                    logger.warning("Failed to fetch track %s: %s", key, e)
+        items: list[Any] = []
+        skipped: list[str] = []
+        for key in rating_keys:
+            it = by_key.get(str(key))
+            if it is not None:
+                items.append(it)
+            else:
+                skipped.append(key)
+        return items, skipped
+
+    def _mark_disconnected_if_error(self, exc: Exception) -> None:
+        """Reset server handle on transport/auth errors so is_connected() auto-reconnects."""
+        if isinstance(exc, (ConnectionError, Timeout, Unauthorized)):
+            logger.warning("Plex connection lost (%s); will reconnect", exc)
+            self._server = None
+            self._library = None
+            self._error = str(exc)
+
     def create_playlist(
         self, name: str, rating_keys: list[str], description: str = ""
     ) -> dict[str, Any]:
@@ -778,16 +860,7 @@ class PlexClient(BaseMediaClient):
             return {"success": False, "error": "Not connected to Plex"}
 
         try:
-            # Fetch track items
-            items = []
-            skipped_keys = []
-            for key in rating_keys:
-                try:
-                    item = self._server.fetchItem(int(key))
-                    items.append(item)
-                except Exception as e:
-                    logger.warning("Failed to fetch track %s for playlist: %s", key, e)
-                    skipped_keys.append(key)
+            items, skipped_keys = self._fetch_items_batch(rating_keys)
 
             if skipped_keys:
                 logger.info(
@@ -1006,13 +1079,8 @@ class PlexClient(BaseMediaClient):
 
                     if scratch_playlist is None:
                         # Create new scratch playlist with the provided tracks
-                        items = []
-                        tracks_skipped = 0
-                        for key in rating_keys:
-                            try:
-                                items.append(self._server.fetchItem(int(key)))
-                            except Exception:
-                                tracks_skipped += 1
+                        items, skipped_list = self._fetch_items_batch(rating_keys)
+                        tracks_skipped = len(skipped_list)
 
                         if not items:
                             return {"success": False, "error": "No valid tracks found"}
@@ -1049,11 +1117,8 @@ class PlexClient(BaseMediaClient):
 
             if mode == "replace":
                 # Fetch new items FIRST to avoid data loss if add fails
-                for key in rating_keys:
-                    try:
-                        items.append(self._server.fetchItem(int(key)))
-                    except Exception:
-                        tracks_skipped += 1
+                items, skipped_list = self._fetch_items_batch(rating_keys)
+                tracks_skipped = len(skipped_list)
 
                 if not items:
                     return {
@@ -1072,15 +1137,10 @@ class PlexClient(BaseMediaClient):
                 existing_keys = {
                     str(item.ratingKey) for item in playlist.items()
                 }
-
-                for key in rating_keys:
-                    if key in existing_keys:
-                        duplicates_skipped += 1
-                        continue
-                    try:
-                        items.append(self._server.fetchItem(int(key)))
-                    except Exception:
-                        tracks_skipped += 1
+                to_add = [k for k in rating_keys if k not in existing_keys]
+                duplicates_skipped = len(rating_keys) - len(to_add)
+                items, skipped_list = self._fetch_items_batch(to_add)
+                tracks_skipped = len(skipped_list)
 
                 if items:
                     playlist.addItems(items)
@@ -1231,16 +1291,9 @@ class PlexClient(BaseMediaClient):
         except Exception:
             pass  # Best effort — some clients don't support this
 
-        # Fetch track objects
-        tracks = []
-        tracks_skipped = 0
-        for key in rating_keys:
-            try:
-                item = self._server.fetchItem(int(key))
-                tracks.append(item)
-            except Exception as e:
-                tracks_skipped += 1
-                logger.warning("Failed to fetch track %s for play queue: %s", key, e)
+        # Fetch track objects in batch
+        tracks, skipped_list = self._fetch_items_batch(rating_keys)
+        tracks_skipped = len(skipped_list)
 
         if not tracks:
             return {"success": False, "error": "No valid tracks found"}

@@ -55,7 +55,9 @@ ANALYZER_MOODS = {"relaxed": "Relaxed", "happy": "Happy", "sad": "Sad", "danceab
                   "party": "Party", "aggressive": "Aggressive"}
 
 _lock = threading.Lock()
+_emb_lock = threading.Lock()
 _emb_cache: dict[str, Any] = {}
+_ensured_dbs: set[str] = set()
 
 
 def source_path() -> Path:
@@ -329,17 +331,18 @@ ENERGY_LOW = {
 CUE_NAMES = ("dance", "onset_rate", "dyn_complexity", "centroid", "flux")
 
 
-def _logistic(X, y, lam: float = 10.0, iterations: int = 12):
+def _logistic(X, y, lam: float = 10.0, iterations: int = 12, sample_weight=None):
     """L2-regularised logistic regression by Newton steps; X already standardised, bias added here."""
     import numpy as np
 
     Z = np.hstack([X, np.ones((len(X), 1))])
     w = np.zeros(Z.shape[1])
     reg = lam * np.r_[np.ones(Z.shape[1] - 1), 0.0]
+    sw = np.ones(len(X)) if sample_weight is None else np.asarray(sample_weight, dtype=float)
     for _ in range(iterations):
         p = 1 / (1 + np.exp(-np.clip(Z @ w, -30, 30)))
-        g = Z.T @ (p - y) + reg * w
-        H = (Z * (p * (1 - p))[:, None]).T @ Z + np.diag(reg)
+        g = Z.T @ (sw * (p - y)) + reg * w
+        H = (Z * (sw * p * (1 - p))[:, None]).T @ Z + np.diag(reg)
         w -= np.linalg.solve(H, g)
     return w
 
@@ -369,30 +372,44 @@ def _cue_matrix(cues: list[tuple]):
     return M
 
 
-def compute_energy(embeddings: dict[str, bytes], cues: dict[str, tuple], arousal: dict[str, float],
-                   labels: dict[str, int], folds: int = 5, head: dict | None = None
-                   ) -> tuple[dict[str, float], dict[str, str], dict]:
-    """Energy per track (percentile 0..1), its source, and how well it was checked.
+def _build_std_matrix(embeddings: dict[str, bytes], keys: list[str]):
+    """Build unit-normalized, standardized float32 matrix without b''.join() or float64 full-matrix spikes."""
+    import numpy as np
 
-    1. CLAP vector -> energy: logistic regression on tracks Plex tags as energetic vs calm, cross-validated.
-    2. Tracks without a vector: Essentia's loudness-independent cues, fitted to the CLAP score where both exist.
-    3. Neither: the analyzer's arousal, fitted the same way. All scores share one scale, then become percentiles.
-    """
+    dim = len(embeddings[keys[0]]) // 4
+    X = np.empty((len(keys), dim), dtype=np.float32)
+    for i, k in enumerate(keys):
+        X[i] = np.frombuffer(embeddings[k], dtype="<f4")
+    norms = np.maximum(np.linalg.norm(X, axis=1, keepdims=True), np.float32(1e-9))
+    X /= norms
+    mu = X.mean(axis=0)
+    sd = X.std(axis=0) + np.float32(1e-6)
+    X -= mu
+    X /= sd
+    return X, mu.astype(float), sd.astype(float)
+
+
+def compute_energy(embeddings: dict[str, bytes], cues: dict[str, tuple], arousal: dict[str, float],
+                   labels: dict[str, int], folds: int = 5, head: dict | None = None,
+                   precomputed: tuple | None = None,
+                   ) -> tuple[dict[str, float], dict[str, str], dict]:
+    """Energy per track (percentile 0..1), its source, and how well it was checked."""
     import numpy as np
 
     quality: dict[str, Any] = {}
     logit: dict[str, float] = {}
     source: dict[str, str] = {}
-    keys = [k for k, e in embeddings.items() if e]
+    keys = [k for k, e in embeddings.items() if e] if precomputed is None else precomputed[0]
     if keys:
-        X = np.frombuffer(b"".join(embeddings[k] for k in keys), dtype="<f4").reshape(len(keys), -1).astype(float)
-        X /= np.maximum(np.linalg.norm(X, axis=1, keepdims=True), 1e-9)
-        mu, sd = X.mean(axis=0), X.std(axis=0) + 1e-6
-        X = (X - mu) / sd
+        if precomputed is not None:
+            keys, X, mu, sd = precomputed
+        else:
+            X, mu, sd = _build_std_matrix(embeddings, keys)
         index = {k: i for i, k in enumerate(keys)}
         lab = [k for k in keys if k in labels]
         if len(lab) >= 200 and 0 < sum(labels[k] for k in lab) < len(lab):
-            A, y = X[[index[k] for k in lab]], np.array([labels[k] for k in lab], dtype=float)
+            A = X[[index[k] for k in lab]].astype(float)
+            y = np.array([labels[k] for k in lab], dtype=float)
             fold = np.random.default_rng(7).integers(0, folds, len(lab))
             aucs, accs = [], []
             for f in range(folds):
@@ -403,7 +420,8 @@ def compute_energy(embeddings: dict[str, bytes], cues: dict[str, tuple], arousal
             quality.update(energy_model="clap+plex-moods", labelled=len(lab), energetic=int(y.sum()),
                            cv_auc=round(float(np.mean(aucs)), 3), cv_accuracy=round(float(np.mean(accs)), 3))
             w = _logistic(A, y)
-            for k, v in zip(keys, _score(X, w)):
+            sc_all = X @ w[:-1].astype(np.float32) + np.float32(w[-1])
+            for k, v in zip(keys, sc_all):
                 logit[k] = float(v)
                 source[k] = "clap"
             if head is not None:
@@ -483,22 +501,23 @@ VALENCE_DARK = {"Sad", "Melancholy", "Gloomy", "Dark", "Brooding", "Bleak", "Som
                 "Tense/Anxious", "Ominous"}
 
 
-def compute_valence(embeddings: dict[str, bytes], labels: dict[str, int], folds: int = 5, head: dict | None = None
+def compute_valence(embeddings: dict[str, bytes], labels: dict[str, int], folds: int = 5, head: dict | None = None,
+                    precomputed: tuple | None = None,
                     ) -> tuple[dict[str, float], dict[str, Any]]:
-    """Bright (1) vs dark (0) per track with a vector, as a percentile, learned like energy from Plex moods.
-    The analyzer's own valence separated Plex's bright and dark tracks with AUC 0.74; this model 0.84 (2026-12-20)."""
+    """Bright (1) vs dark (0) per track with a vector, as a percentile, learned like energy from Plex moods."""
     import numpy as np
 
-    keys = [k for k, e in embeddings.items() if e]
+    keys = [k for k, e in embeddings.items() if e] if precomputed is None else precomputed[0]
     lab = [k for k in keys if k in labels]
     if len(lab) < 200 or not 0 < sum(labels[k] for k in lab) < len(lab):
         return {}, {}
-    X = np.frombuffer(b"".join(embeddings[k] for k in keys), dtype="<f4").reshape(len(keys), -1).astype(float)
-    X /= np.maximum(np.linalg.norm(X, axis=1, keepdims=True), 1e-9)
-    mu, sd = X.mean(axis=0), X.std(axis=0) + 1e-6
-    X = (X - mu) / sd
+    if precomputed is not None:
+        keys, X, mu, sd = precomputed
+    else:
+        X, mu, sd = _build_std_matrix(embeddings, keys)
     index = {k: i for i, k in enumerate(keys)}
-    A, y = X[[index[k] for k in lab]], np.array([labels[k] for k in lab], dtype=float)
+    A = X[[index[k] for k in lab]].astype(float)
+    y = np.array([labels[k] for k in lab], dtype=float)
     fold = np.random.default_rng(7).integers(0, folds, len(lab))
     aucs = []
     for f in range(folds):
@@ -510,7 +529,7 @@ def compute_valence(embeddings: dict[str, bytes], labels: dict[str, int], folds:
         quality["valence_model"] = "analyzer (model too weak)"
         return {}, quality
     w = _logistic(A, y)
-    sc = _score(X, w)
+    sc = X @ w[:-1].astype(np.float32) + np.float32(w[-1])
     if head is not None:
         n = max(len(sc) - 1, 1)
         ordered = np.sort(sc)
@@ -632,10 +651,18 @@ def import_features(force: bool = False) -> dict[str, Any]:
                     if mood in ANALYZER_MOODS and value is not None and value >= MOOD_TAG_MIN:
                         tags.append((rk, ANALYZER_MOODS[mood]))
 
+        # Free huge matching dicts before building the CLAP feature matrix
+        essentia_checked = len(checks)
+        del index, titles, checks
         energy_head: dict = {}
         valence_head: dict = {}
-        energy, energy_src, quality = compute_energy(embeddings, cues, arousal, labels, head=energy_head)
-        valence, valence_quality = compute_valence(embeddings, valence_labels, head=valence_head)
+        emb_keys = [k for k, e in embeddings.items() if e]
+        precomputed = (emb_keys, *_build_std_matrix(embeddings, emb_keys)) if emb_keys else None
+        energy, energy_src, quality = compute_energy(embeddings, cues, arousal, labels, head=energy_head,
+                                                     precomputed=precomputed)
+        valence, valence_quality = compute_valence(embeddings, valence_labels, head=valence_head,
+                                                   precomputed=precomputed)
+        del precomputed, cues, arousal, labels, valence_labels
         quality.update(valence_quality)
         for rk, v in valence.items():
             rows[rk]["valence"] = v
@@ -644,7 +671,7 @@ def import_features(force: bool = False) -> dict[str, Any]:
             r["energy"], r["energy_source"] = (round(e, 3) if e is not None else None), energy_src.get(rk)
         quality["calibration"] = write_calibration(energy_head, valence_head, overrides, emb_model)
         quality.update(
-            matched_by_title=by_title, essentia_checked=len(checks), analyzer_matched=sum(1 for r in rows.values() if r["valence"] is not None),
+            matched_by_title=by_title, essentia_checked=essentia_checked, analyzer_matched=sum(1 for r in rows.values() if r["valence"] is not None),
             bpm_sources=_count(r["bpm_source"] for r in rows.values()),
             bpm_confident=sum(1 for r in rows.values() if r["bpm_conf"] >= BPM_CONFIDENT),
             key_confident=sum(1 for r in rows.values() if r["key_conf"] >= KEY_CONFIDENT),
@@ -664,9 +691,10 @@ def import_features(force: bool = False) -> dict[str, Any]:
         finally:
             conn.close()
         if written["vectors_changed"]:
-            _emb_cache.clear()  # only then: reloading the vectors and their reduction costs ~10 s and ~100 MB
+            with _emb_lock:
+                _emb_cache.clear()  # only then: reloading the vectors and their reduction costs ~10 s and ~100 MB
         logger.info("Audio features: %d of %d library tracks (%d with a sound vector, %d checked by Essentia); "
-                    "written %s; energy model %s", len(rows), len(library), embedded, len(checks), written, quality)
+                    "written %s; energy model %s", len(rows), len(library), embedded, essentia_checked, written, quality)
         return {"success": True, "matched": len(rows), "embedded": embedded, "library": len(library),
                 "quality": quality}
     except Exception as e:
@@ -804,49 +832,101 @@ def features_for(keys: Iterable[str]) -> dict[str, dict[str, Any]]:
 
 def _embeddings():
     """(keys, unit-length matrix, key -> row, median random-pair distance), cached until the next import."""
-    if "matrix" in _emb_cache:
-        return _emb_cache["keys"], _emb_cache["matrix"], _emb_cache["index"], _emb_cache["median"]
+    with _emb_lock:
+        if "matrix" in _emb_cache:
+            return _emb_cache["keys"], _emb_cache["matrix"], _emb_cache["index"], _emb_cache["median"]
+        import numpy as np
+
+        conn = _conn()
+        keys: list[str] = []
+        matrix = None
+        try:
+            total = conn.execute("SELECT COUNT(*) FROM audio_features WHERE embedding IS NOT NULL").fetchone()[0]
+            if not total:
+                matrix = np.zeros((0, 512), dtype=np.float32)
+                median = 1.0
+            else:
+                cur = conn.execute("SELECT rating_key, embedding FROM audio_features WHERE embedding IS NOT NULL")
+                pos = 0
+                while True:
+                    batch = cur.fetchmany(4096)
+                    if not batch:
+                        break
+                    if matrix is None:
+                        matrix = np.empty((total, len(batch[0][1]) // 4), dtype=np.float32)
+                    for rk, blob in batch:
+                        keys.append(rk)
+                        matrix[pos] = np.frombuffer(blob, dtype="<f4")
+                        pos += 1
+                matrix = matrix[:pos]
+                matrix /= np.maximum(np.linalg.norm(matrix, axis=1, keepdims=True), np.float32(1e-9))
+                rng = np.random.default_rng(7)
+                a, b = rng.integers(0, len(keys), 3000), rng.integers(0, len(keys), 3000)
+                median = float(np.median(1 - np.sum(matrix[a] * matrix[b], axis=1))) or 1.0
+        finally:
+            conn.close()
+        _emb_cache.update(keys=keys, matrix=matrix, index={k: i for i, k in enumerate(keys)}, median=median)
+        return keys, matrix, _emb_cache["index"], median
+
+
+def _pca_basis(matrix):
+    """Top-128 principal component basis of matrix using fast (D x D) symmetric eigh (50-100x faster than full SVD)."""
     import numpy as np
 
-    conn = _conn()
-    try:
-        rows = conn.execute("SELECT rating_key, embedding FROM audio_features WHERE embedding IS NOT NULL").fetchall()
-    finally:
-        conn.close()
-    keys = [r[0] for r in rows]
-    if not keys:
-        matrix = np.zeros((0, 512), dtype=np.float32)
-        median = 1.0
-    else:
-        matrix = np.empty((len(rows), len(rows[0][1]) // 4), dtype=np.float32)  # no joined copy: ~235 MB less peak
-        for i, r in enumerate(rows):
-            matrix[i] = np.frombuffer(r[1], dtype="<f4")
-        del rows
-        matrix /= np.maximum(np.linalg.norm(matrix, axis=1, keepdims=True), 1e-9)
-        rng = np.random.default_rng(7)
-        a, b = rng.integers(0, len(keys), 3000), rng.integers(0, len(keys), 3000)
-        median = float(np.median(1 - np.sum(matrix[a] * matrix[b], axis=1))) or 1.0
-    _emb_cache.update(keys=keys, matrix=matrix, index={k: i for i, k in enumerate(keys)}, median=median)
-    return keys, matrix, _emb_cache["index"], median
+    n = len(matrix)
+    mean = matrix.mean(axis=0)
+    sample = matrix[np.random.default_rng(1).choice(n, min(15000, n), replace=False)] - mean
+    cov = (sample.T @ sample).astype(np.float64)
+    _, vecs = np.linalg.eigh(cov)
+    k = min(128, vecs.shape[1])
+    return mean, vecs[:, -k:][:, ::-1].T.astype(np.float32)
 
 
 def _reduced():
-    """The sound vectors as 128 standardised principal components (99% of the variance), cached with the matrix.
-    Small enough to fit a model per request in well under a second."""
-    if "reduced" in _emb_cache:
-        return _emb_cache["reduced"]
+    """The sound vectors as 128 standardised principal components (99% of the variance), cached with the matrix."""
     import numpy as np
 
+    with _emb_lock:
+        if "reduced" in _emb_cache:
+            return _emb_cache["reduced"]
     keys, matrix, _, _ = _embeddings()
     if len(keys) < 500:
         return None
-    mean = matrix.mean(axis=0)
-    sample = matrix[np.random.default_rng(1).choice(len(keys), min(15000, len(keys)), replace=False)] - mean
-    basis = np.linalg.svd(sample, full_matrices=False)[2][:128]
-    reduced = matrix @ basis.T  # no centred copy of the full matrix (117 MB); standardising removes the offset
-    reduced = ((reduced - reduced.mean(axis=0)) / (reduced.std(axis=0) + 1e-9)).astype(np.float32)  # 29 MB
-    _emb_cache["reduced"] = reduced
-    return reduced
+    with _emb_lock:
+        if "reduced" in _emb_cache:
+            return _emb_cache["reduced"]
+        _, basis = _pca_basis(matrix)
+        reduced = matrix @ basis.T
+        reduced = ((reduced - reduced.mean(axis=0)) / (reduced.std(axis=0) + 1e-9)).astype(np.float32)
+        _emb_cache["reduced"] = reduced
+        return reduced
+
+
+def _pca_unit():
+    """128-d un-whitened (variance-preserving), L2-normalized PCA projection for spherical clustering & taste."""
+    import numpy as np
+
+    with _emb_lock:
+        if "pca_unit" in _emb_cache:
+            return _emb_cache["pca_unit"]
+    keys, matrix, _, _ = _embeddings()
+    if len(keys) < 500:
+        return None
+    with _emb_lock:
+        if "pca_unit" in _emb_cache:
+            return _emb_cache["pca_unit"]
+        mean, basis = _pca_basis(matrix)
+        proj = (matrix - mean) @ basis.T
+        proj /= np.maximum(np.linalg.norm(proj, axis=1, keepdims=True), np.float32(1e-9))
+        _emb_cache["pca_unit"] = proj.astype(np.float32)
+        return _emb_cache["pca_unit"]
+
+
+def has_cached_mood_model(wanted: list[str], top: int = CENTROID_TOP, bonus: float = CENTROID_BONUS) -> bool:
+    """True when mood_model_scores already holds a cached result for these wanted moods (avoids scanning track_moods)."""
+    want = frozenset(wanted)
+    models = _emb_cache.get("mood_models") or {}
+    return any(k[0] == want and k[2] == top and k[3] == bonus for k in models)
 
 
 MOOD_MODEL_MIN = 60  # positives needed to learn what a set of moods sounds like
@@ -999,10 +1079,17 @@ def transition_penalty(a: dict | None, b: dict | None) -> float:
         penalty += min(0.5, max(0.0, jump - 0.04) * 2.5)  # ~4% drift is free, ~25% costs the max
     steps = camelot_steps(a.get("camelot"), b.get("camelot"))
     if steps is not None and key_sure(a) and key_sure(b):
-        penalty += 0.0 if steps <= 1 else min(0.3, 0.1 * (steps - 1))
+        if steps <= 1:
+            penalty += 0.0
+        elif steps == 2:
+            # +2 same-letter move is a classic energy boost; relative+step clash costs more
+            same_mode = (a.get("camelot", "")[-1:] == b.get("camelot", "")[-1:])
+            penalty += 0.15 if same_mode else 0.30
+        else:
+            penalty += min(0.65, 0.25 + 0.12 * (steps - 2))
     if a.get("energy") is not None and b.get("energy") is not None:
         # energy is now a measured percentile (no longer loudness), so a big jump is a real jolt: 0.6 apart costs ~0.5
-        penalty += 1.0 * max(0.0, abs(a["energy"] - b["energy"]) - 0.12)
+        penalty += 1.0 * max(0.0, abs(a["energy"] - b["energy"]) - 0.15)
     return penalty
 
 
@@ -1045,7 +1132,7 @@ def arc_target(arc: str, pos: float) -> float:
     return 0.5
 
 
-WAVE = 0.12  # zigzag around the arc: consecutive album tracks alternate up and down in energy (arXiv 2408.04383)
+WAVE = 0.07  # calibrated zigzag around the arc: alternates energy without fighting transition_penalty
 
 
 def wave_target(arc: str, pos: float, position: int, wave: float = 0.0) -> float:
@@ -1079,8 +1166,16 @@ def wants_no_vocals(prompt: str | None) -> bool:
 
 
 def without_vocals(keys: Iterable[str]) -> set[str]:
-    """The keys of these tracks that measure as instrumental."""
-    return {k for k, f in features_for(keys).items() if (f.get("instrumental") or 0) >= INSTRUMENTAL}
+    """The keys of these tracks that measure as instrumental (single SQL scan instead of 85 chunks)."""
+    wanted = set(keys)
+    if not wanted:
+        return set()
+    conn = _conn()
+    try:
+        rows = conn.execute("SELECT rating_key FROM audio_features WHERE instrumental >= ?", (INSTRUMENTAL,))
+        return {r[0] for r in rows if r[0] in wanted}
+    finally:
+        conn.close()
 
 
 def describe(f: dict | None) -> str:

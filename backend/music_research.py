@@ -85,12 +85,8 @@ def _filter_wikipedia_sections(text: str) -> str:
     return filtered
 
 
-def _is_safe_url(url: str) -> bool:
-    """Validate that a URL is safe to fetch (not a private/internal address).
-
-    NOTE: Subject to DNS rebinding (TOCTOU between resolution and fetch).
-    Acceptable here because URLs come from MusicBrainz relations, not user input.
-    """
+async def _is_safe_url_async(url: str) -> bool:
+    """Async SSRF check using the event loop's resolver so DNS lookups never stall FastAPI."""
     try:
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https"):
@@ -98,13 +94,14 @@ def _is_safe_url(url: str) -> bool:
         hostname = parsed.hostname
         if not hostname:
             return False
-        for info in socket.getaddrinfo(hostname, None, socket.AF_UNSPEC):
+        infos = await asyncio.get_running_loop().getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
+        for info in infos:
             addr = info[4][0]
             ip = ipaddress.ip_address(addr)
             if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
                 return False
         return True
-    except (ValueError, socket.gaierror):
+    except (ValueError, socket.gaierror, OSError):
         return False
 
 
@@ -521,8 +518,8 @@ class MusicResearchClient:
             logger.info("Skipping AllMusic URL (TOS): %s", url)
             return None
 
-        # SSRF protection: reject private/internal URLs
-        if not _is_safe_url(url):
+        # SSRF protection: reject private/internal URLs (async DNS lookup)
+        if not await _is_safe_url_async(url):
             logger.warning("Rejecting unsafe review URL: %s", url)
             return None
 
@@ -534,7 +531,7 @@ class MusicResearchClient:
             redirects_followed = 0
             while resp.is_redirect and redirects_followed < 5:
                 redirect_url = str(resp.next_request.url) if resp.next_request else None
-                if not redirect_url or not _is_safe_url(redirect_url):
+                if not redirect_url or not await _is_safe_url_async(redirect_url):
                     logger.warning("Rejecting unsafe redirect: %s", redirect_url)
                     return None
                 resp = await client.get(redirect_url, follow_redirects=False)
@@ -604,23 +601,28 @@ class MusicResearchClient:
                 research.label = release_data.get("label")
                 research.credits = release_data.get("credits", {})
 
-        # Step 4: Wikipedia summary (full research only)
-        # Try direct Wikipedia URL first, fall back to Wikidata resolution
-        wikipedia_url = rg_data.get("wikipedia_url")
+        # Step 4 & 5: Fetch Wikipedia summary and review texts concurrently
+        review_urls = rg_data.get("review_urls", []) if full else []
+        wikipedia_url = rg_data.get("wikipedia_url") if full else None
         if full and not wikipedia_url and rg_data.get("wikidata_url"):
             wikipedia_url = await self.resolve_wikidata_to_wikipedia(rg_data["wikidata_url"])
-        if full and wikipedia_url:
-            summary = await self.fetch_wikipedia_summary(wikipedia_url)
-            if summary:
-                research.wikipedia_summary = summary
 
-        # Step 5: Fetch review texts (full research only)
-        review_urls = rg_data.get("review_urls", [])
-        if full and review_urls:
-            for review_url in review_urls[:2]:
-                text = await self.fetch_review_text(review_url)
-                if text:
-                    research.review_texts.append(text)
+        tasks = []
+        if full and wikipedia_url:
+            tasks.append(self.fetch_wikipedia_summary(wikipedia_url))
+        else:
+            tasks.append(asyncio.sleep(0, result=None))
+        for review_url in review_urls[:2]:
+            tasks.append(self.fetch_review_text(review_url))
+
+        if full and (wikipedia_url or review_urls):
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            wiki_res = results[0]
+            if isinstance(wiki_res, str) and wiki_res:
+                research.wikipedia_summary = wiki_res
+            for rev_res in results[1:]:
+                if isinstance(rev_res, str) and rev_res:
+                    research.review_texts.append(rev_res)
 
         return research
 

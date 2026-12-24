@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import random
 import re
 import threading
-import time
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -154,6 +154,12 @@ async def lifespan(app: FastAPI):
 
     # Initialize DB schema early so migration flag is set
     library_cache.ensure_db_initialized().close()
+    try:
+        cleared = scheduler.clear_stale_runs()
+        if cleared:
+            logger.info("Cleared %d stale schedule running marker(s) from previous run", cleared)
+    except Exception as e:
+        logger.warning("Could not clear stale schedule markers: %s", e)
 
     # Genre groups follow the library: after each sync, and now in case the tags or settings changed while stopped
     if genre_groups.update not in library_cache.after_sync:
@@ -167,11 +173,27 @@ async def lifespan(app: FastAPI):
         threading.Thread(target=sonic.sync_moods_if_due, name="mood-sync", daemon=True).start()
 
     # Fork addition: audio analyzer features (tempo, key, energy, sound vectors) and ListenBrainz listens
-    for hook in (audio.import_if_due, listening.after_library_sync):
+    for hook in (audio.import_if_due, listening.after_library_sync, library_cache.backfill_indexes):
         if hook not in library_cache.after_sync:
             library_cache.after_sync.append(hook)
     if library_cache.has_cached_tracks():
-        threading.Thread(target=audio.import_if_due, name="audio-import", daemon=True).start()
+        def _boot_audio_and_warm():
+            try:
+                library_cache.backfill_indexes()
+            except Exception:
+                logger.exception("Index backfill failed on boot")
+            audio.import_if_due()
+            try:
+                from backend import discovery, lb_recs, taste
+
+                if audio.has_embeddings():
+                    taste.model()
+                    discovery.clusters()
+                lb_recs.refresh()
+            except Exception as e:
+                logger.debug("Post-boot warmup skipped: %s", e)
+
+        threading.Thread(target=_boot_audio_and_warm, name="audio-import", daemon=True).start()
         threading.Thread(target=listening.sync, name="listen-sync", daemon=True).start()
     roon_control.start()
 
@@ -187,13 +209,24 @@ async def lifespan(app: FastAPI):
 
     freshness_task = asyncio.create_task(_keep_library_fresh()) if LIBRARY_CHECK_INTERVAL > 0 else None
     schedule_task = asyncio.create_task(_run_due_schedules())
+    warmup_task = asyncio.create_task(_background_refresh_loop())
 
     yield
 
     # Shutdown: clean up resources
-    if freshness_task:
-        freshness_task.cancel()
-    schedule_task.cancel()
+    for task in (freshness_task, schedule_task, warmup_task):
+        if task:
+            task.cancel()
+    for task in (freshness_task, schedule_task, warmup_task):
+        if task:
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+    try:
+        await asyncio.to_thread(roon_control.stop)
+    except Exception as e:
+        logger.debug("Error stopping Roon control on shutdown: %s", e)
     if _music_research_client is not None:
         await _music_research_client.close()
     if _art_proxy_client is not None:
@@ -208,9 +241,109 @@ app = FastAPI(
 )
 
 
-# =============================================================================
-# Config Helpers
-# =============================================================================
+def _validate_service_url(url: str | None) -> str:
+    """Block non-HTTP(S) schemes and cloud metadata link-local IPs while allowing homelab LAN/localhost."""
+    import ipaddress
+    from urllib.parse import urlparse
+
+    raw = (url or "").strip()
+    if not raw:
+        raise HTTPException(status_code=400, detail="URL is required")
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise HTTPException(status_code=400, detail="Only http:// and https:// URLs are allowed")
+    host = parsed.hostname.lower()
+    if host in ("0.0.0.0", "metadata.google.internal", "169.254.169.254"):
+        raise HTTPException(status_code=400, detail="URL host is not allowed")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_link_local or ip.is_unspecified:
+            raise HTTPException(status_code=400, detail="URL IP range is not allowed")
+    except ValueError:
+        pass
+    return raw
+
+
+@app.middleware("http")
+async def optional_api_token_auth(request: Request, call_next):
+    """When MEDIASAGE_API_TOKEN is configured, require it on /api/* (except /api/livez)."""
+    expected = (os.environ.get("MEDIASAGE_API_TOKEN") or "").strip()
+    path = request.url.path
+    if expected and path.startswith("/api/") and path != "/api/livez":
+        import secrets
+
+        supplied = request.headers.get("x-api-token") or ""
+        auth = request.headers.get("authorization") or ""
+        if not supplied and auth.lower().startswith("bearer "):
+            supplied = auth[7:].strip()
+        if not secrets.compare_digest(supplied, expected):
+            return Response(
+                content=json.dumps({"detail": "Unauthorized"}),
+                status_code=401,
+                media_type="application/json",
+            )
+    return await call_next(request)
+
+
+from backend.routers.insights import router as _insights_router  # noqa: E402
+from backend.routers.insights import sound_summary as _sound  # noqa: E402
+from backend.routers.presets import router as _presets_router  # noqa: E402
+from backend.routers.roon import router as _roon_router  # noqa: E402
+
+app.include_router(_roon_router)
+app.include_router(_presets_router)
+app.include_router(_insights_router)
+
+
+def _background_warmup_once() -> None:
+    """Keep LB recommendations, taste model, and discovery clusters warm off the SSE request path."""
+    if not library_cache.has_cached_tracks():
+        return
+    try:
+        library_cache.backfill_indexes()
+    except Exception as e:
+        logger.debug("Index backfill skipped: %s", e)
+    try:
+        from backend import discovery, lb_recs, taste
+
+        lb_recs.refresh()
+        if audio.has_embeddings():
+            taste.model()
+            discovery.clusters()
+    except Exception as e:
+        logger.warning("Background warmup step failed: %s", e)
+
+
+async def _background_refresh_loop() -> None:
+    while True:
+        await asyncio.sleep(1800)  # every 30 min (each step self-throttles: LB 24h, taste 6h)
+        try:
+            await asyncio.to_thread(_background_warmup_once)
+        except Exception as e:
+            logger.debug("Background refresh loop error: %s", e)
+
+
+_ART_CACHE_MAX = 200
+_art_cache: "OrderedDict[str, tuple[bytes, str, str]]" = OrderedDict()
+
+
+def _art_cache_get(key: str) -> tuple[bytes, str, str] | None:
+    entry = _art_cache.get(key)
+    if entry is not None:
+        _art_cache.move_to_end(key)
+    return entry
+
+
+def _art_cache_put(key: str, content: bytes, media_type: str) -> str:
+    import hashlib
+
+    etag = f'"{hashlib.md5(content).hexdigest()}"'
+    if len(content) <= 250_000:  # cap per-image cache size (~6 MB max total)
+        _art_cache[key] = (content, media_type, etag)
+        _art_cache.move_to_end(key)
+        while len(_art_cache) > _ART_CACHE_MAX:
+            _art_cache.popitem(last=False)
+    return etag
 
 
 # The library keeps itself fresh without anyone poking it.
@@ -394,10 +527,11 @@ async def health_check() -> HealthResponse:
     """Check application health status."""
     config = get_config()
     media_client = get_current_media_client()
+    connected = await asyncio.to_thread(media_client.is_connected) if media_client else False
 
     return HealthResponse(
         status="healthy",
-        plex_connected=media_client.is_connected() if media_client else False,
+        plex_connected=connected,
         llm_configured=_is_llm_configured(config),
         media_server=config.media_server,
         **await asyncio.to_thread(_subsystem_status),
@@ -810,7 +944,7 @@ async def ollama_status(
 ) -> OllamaStatus:
     """Check Ollama connection status."""
     config = get_config()
-    ollama_url = url or config.llm.ollama_url
+    ollama_url = _validate_service_url(url or config.llm.ollama_url)
     return await asyncio.to_thread(get_ollama_status, ollama_url)
 
 
@@ -820,7 +954,7 @@ async def ollama_models(
 ) -> OllamaModelsResponse:
     """List available Ollama models."""
     config = get_config()
-    ollama_url = url or config.llm.ollama_url
+    ollama_url = _validate_service_url(url or config.llm.ollama_url)
     return await asyncio.to_thread(list_ollama_models, ollama_url)
 
 
@@ -831,7 +965,7 @@ async def ollama_model_info(
 ) -> OllamaModelInfo | None:
     """Get detailed info about an Ollama model."""
     config = get_config()
-    ollama_url = url or config.llm.ollama_url
+    ollama_url = _validate_service_url(url or config.llm.ollama_url)
     info = await asyncio.to_thread(get_ollama_model_info, ollama_url, model)
     if info is None:
         raise HTTPException(status_code=404, detail=f"Model '{model}' not found")
@@ -1047,114 +1181,55 @@ def _track_label(rating_key: str) -> str | None:
         return None
 
 
-@app.get("/api/logs/{kind}")
-async def run_logs(kind: str, limit: int = Query(50, ge=1, le=1000), schedule_id: str | None = None,
-                   run_id: str | None = None) -> dict:
-    """Fork addition: the run logs, newest first (runs, refreshes, feedback, votes, roon)."""
-    if kind not in {"runs", "refreshes", "feedback", "votes", "roon"}:
-        raise HTTPException(status_code=404, detail="Unknown log")
-    return {"records": runlog.read(kind, limit, schedule_id=schedule_id, run_id=run_id)}
-
-
 @app.get("/api/schedules/{schedule_id}/history")
 async def schedule_history(schedule_id: str) -> dict:
     """Fork addition: the last runs of a schedule (moment, cost, duration, how they were listened to)."""
-    if not scheduler.get_schedule(schedule_id):
+    if not await asyncio.to_thread(scheduler.get_schedule, schedule_id):
         raise HTTPException(status_code=404, detail="Schedule not found")
-    return {"runs": scheduler.history(schedule_id)}
+    return {"runs": await asyncio.to_thread(scheduler.history, schedule_id)}
 
 
 @app.get("/api/schedules/{schedule_id}/tracks")
 async def schedule_tracks(schedule_id: str) -> dict:
     """Fork addition: the playlist's current tracks with why the AI picked them, tempo/key/energy, whether
     they were heard or skipped, and votes."""
-    schedule = scheduler.get_schedule(schedule_id)
+    schedule = await asyncio.to_thread(scheduler.get_schedule, schedule_id)
     if not schedule:
         raise HTTPException(status_code=404, detail="Schedule not found")
     media_client = get_current_media_client()
     if not media_client or not hasattr(media_client, "get_playlist_track_keys"):
         raise HTTPException(status_code=503, detail="Media server not connected")
     keys = await asyncio.to_thread(media_client.get_playlist_track_keys, schedule["playlist_id"])
-    report = listening.playlist_report(keys, schedule.get("last_run_at") or schedule.get("created_at"))
-    heard, skipped = set(report["heard_keys"]), set(report["skipped_keys"])
-    feats = audio.features_for(keys)
-    reasons = scheduler.latest_reasons(schedule_id)
-    banned = set(listening.banned(schedule_id))
-    ratings = library_cache.user_ratings(keys)
-    tracks = []
-    for key in keys:
-        f = feats.get(key) or {}
-        tracks.append({
-            "rating_key": key, "reason": reasons.get(key, ""),
-            **_sound(f),
-            "heard": key in heard, "skipped": key in skipped, "banned": key in banned,
-            "favourite": (ratings.get(key) or 0) >= 8,
-        })
-    arc = (schedule["request"] or {}).get("energy_arc", "auto")
-    last = runlog.read("runs", 1, schedule_id=schedule_id)
-    if last:  # the arc that was actually used (auto resolves per daypart)
-        arc = next((st.get("arc") for st in last[0].get("stages", []) if st.get("stage") == "flow"), arc) or "none"
-    return {"tracks": tracks, "arc": arc}
 
+    def _build_tracks() -> dict:
+        report = listening.playlist_report(keys, schedule.get("last_run_at") or schedule.get("created_at"))
+        heard, skipped = set(report["heard_keys"]), set(report["skipped_keys"])
+        feats = audio.features_for(keys)
+        reasons = scheduler.latest_reasons(schedule_id)
+        banned = set(listening.banned(schedule_id))
+        ratings = library_cache.user_ratings(keys)
+        tracks = []
+        for key in keys:
+            f = feats.get(key) or {}
+            tracks.append({
+                "rating_key": key, "reason": reasons.get(key, ""),
+                **_sound(f),
+                "heard": key in heard, "skipped": key in skipped, "banned": key in banned,
+                "favourite": (ratings.get(key) or 0) >= 8,
+            })
+        arc = (schedule["request"] or {}).get("energy_arc", "auto")
+        last = runlog.read("runs", 1, schedule_id=schedule_id)
+        if last:
+            arc = next((st.get("arc") for st in last[0].get("stages", []) if st.get("stage") == "flow"), arc) or "none"
+        return {"tracks": tracks, "arc": arc}
 
-@app.get("/api/listening/ideas")
-async def listening_ideas() -> dict:
-    """Fork addition: artists to suggest a playlist from: usual at this moment, lately on repeat, and long not heard."""
-    return await asyncio.to_thread(listening.ideas)
-
-
-@app.get("/api/listening/recent")
-async def listening_recent() -> dict:
-    """Fork addition: last heard tracks and artists of the month (ListenBrainz + Roon; Plex plays do not count)."""
-    return await asyncio.to_thread(listening.recent)
-
-
-@app.get("/api/tracks/sound")
-async def tracks_sound(keys: str = Query(..., max_length=4000)) -> dict:
-    """Fork addition: tempo, key and energy per track (comma-separated rating keys)."""
-    wanted = [k for k in keys.split(",") if k.isdigit()][:200]
-    feats = await asyncio.to_thread(audio.features_for, wanted)
-    return {"tracks": {k: _sound(f) for k, f in feats.items()}}
-
-
-def _sound(f: dict) -> dict:
-    return {
-        "bpm": round(f["bpm"]) if f.get("bpm") and (f.get("bpm_conf") or 0) >= audio.BPM_CONFIDENT else None,
-        "camelot": f.get("camelot") if audio.key_sure(f) else None,
-        "energy": round(f["energy"], 2) if f.get("energy") is not None else None,
-    }
-
-
-@app.get("/api/listening/week")
-async def listening_week(days: int = Query(7, ge=1, le=31)) -> dict:
-    """Fork addition: how the generated playlists were listened to lately (for a weekly summary)."""
-    def build() -> dict:
-        listening.sync()
-        schedules = scheduler.list_schedules()
-        runs = {s["id"]: scheduler.history(s["id"], limit=40) for s in schedules}
-        keys = {s["id"]: scheduler.recent_run_keys(s["id"], 40) for s in schedules}
-        summary = listening.week_summary(schedules, runs, keys, days)
-        # Fork addition: the clearest thing the run logs show (backend/run_insights.py), if there is one yet
-        from backend import run_insights
-
-        found = run_insights.analyse(runlog.log_dir(), 30)["findings"]
-        summary["finding"] = run_insights.finding_text(found[0]) if found else None
-        return summary
-    return await asyncio.to_thread(build)
-
-
-@app.get("/api/insights")
-async def run_insights_endpoint(days: int = Query(30, ge=1, le=365)) -> dict:
-    """Fork addition: what the run logs say (skip rates with their n, clear differences, slow stages)."""
-    from backend import run_insights
-
-    return await asyncio.to_thread(run_insights.analyse, runlog.log_dir(), days)
+    return await asyncio.to_thread(_build_tracks)
 
 
 @app.post("/api/schedules/{schedule_id}/cover")
 async def schedule_cover(schedule_id: str) -> dict:
     """Fork addition: make the playlist's cover again from its current tracks."""
-    schedule = scheduler.get_schedule(schedule_id)
+    schedule = await asyncio.to_thread(scheduler.get_schedule, schedule_id)
     if not schedule:
         raise HTTPException(status_code=404, detail="Schedule not found")
     media_client = get_current_media_client()
@@ -1165,68 +1240,6 @@ async def schedule_cover(schedule_id: str) -> dict:
     done = await asyncio.to_thread(covers.update, media_client, schedule["playlist_id"], keys,
                                    label or base, base if label else "")
     return {"updated": done}
-
-
-class RoonPlayRequest(BaseModel):
-    zone_id: str
-    schedule_id: str | None = None
-    title: str | None = None
-    shuffle: bool = False
-
-
-@app.get("/api/roon")
-async def roon_state() -> dict:
-    """Fork addition: Roon connection (as extension) and its zones."""
-    return roon_control.status()
-
-
-@app.get("/api/roon/now")
-async def roon_now() -> dict:
-    """Fork addition: what the zones are playing, matched to the library (for artwork and "more like this")."""
-    return {"zones": await asyncio.to_thread(roon_control.now_playing)}
-
-
-@app.get("/api/roon/playlist")
-async def roon_playlist(title: str) -> dict:
-    """Fork addition: what Roon has in a playlist right now (read-only), to know when a new version has arrived."""
-    try:
-        titles = await asyncio.to_thread(roon_control.playlist_titles, title)
-    except RuntimeError as e:
-        raise HTTPException(status_code=409, detail=str(e))
-    return {"found": titles is not None, "titles": titles or []}
-
-
-@app.post("/api/roon/play")
-async def roon_play(request: RoonPlayRequest) -> dict:
-    """Fork addition: play a generated playlist on a Roon zone."""
-    title = request.title
-    if request.schedule_id:
-        schedule = scheduler.get_schedule(request.schedule_id)
-        if not schedule:
-            raise HTTPException(status_code=404, detail="Schedule not found")
-        title = schedule["playlist_title"]
-    if not title:
-        raise HTTPException(status_code=400, detail="Name a schedule or a playlist title")
-    try:
-        await asyncio.to_thread(roon_control.play_playlist, request.zone_id, title, request.shuffle)
-    except RuntimeError as e:
-        runlog.write("roon", {"zone_id": request.zone_id, "title": title, "shuffle": request.shuffle, "ok": False,
-                              "error": str(e)})
-        raise HTTPException(status_code=409, detail=str(e))
-    runlog.write("roon", {"zone_id": request.zone_id, "title": title, "shuffle": request.shuffle, "ok": True})
-    return {"playing": title}
-
-
-@app.get("/api/listening")
-async def listening_overview(fresh: bool = Query(False)) -> dict:
-    """Fork addition: ListenBrainz feedback per scheduled playlist (cached for 5 minutes)."""
-    if not listening.enabled():
-        return {"status": listening.status(), "playlists": {}}
-    cached = _listening_cache.get("data")
-    if fresh or not cached or time.time() - _listening_cache.get("at", 0) > 300:
-        cached = await asyncio.to_thread(_listening_overview)
-        _listening_cache.update(data=cached, at=time.time())
-    return cached
 
 
 @app.post("/api/library/sync", response_model=SyncTriggerResponse)
@@ -2493,13 +2506,22 @@ async def run_schedule_now(schedule_id: str, background_tasks: BackgroundTasks) 
 
 
 @app.get("/api/art/{rating_key}")
-async def get_album_art(rating_key: str):
-    """Proxy album art from Plex or Jellyfin to avoid exposing credentials to browser."""
+async def get_album_art(rating_key: str, request: Request):
+    """Proxy resized album art from Plex or Jellyfin with LRU cache, ETag, and Cache-Control."""
     config = get_config()
+    cache_key = f"{config.media_server}:{rating_key}"
 
     if config.media_server == "jellyfin":
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", rating_key):
+            raise HTTPException(status_code=400, detail="Invalid item ID format")
+        cached = _art_cache_get(cache_key)
+        if cached:
+            content, media_type, etag = cached
+            if request.headers.get("if-none-match") == etag:
+                return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "public, max-age=86400"})
+            return Response(content=content, media_type=media_type, headers={"ETag": etag, "Cache-Control": "public, max-age=86400"})
         jellyfin_client = get_jellyfin_client()
-        if not jellyfin_client or not jellyfin_client.is_connected():
+        if not jellyfin_client or not await asyncio.to_thread(jellyfin_client.is_connected):
             raise HTTPException(status_code=503, detail="Jellyfin not connected")
 
         art_url = await asyncio.to_thread(jellyfin_client.get_art_url, rating_key)
@@ -2511,10 +2533,10 @@ async def get_album_art(rating_key: str):
                     headers={"Authorization": f'MediaBrowser Token="{config.jellyfin.token}"'},
                 )
                 if response.status_code == 200:
-                    return Response(
-                        content=response.content,
-                        media_type=response.headers.get("content-type", "image/jpeg"),
-                    )
+                    mt = response.headers.get("content-type", "image/jpeg")
+                    etag = _art_cache_put(cache_key, response.content, mt)
+                    return Response(content=response.content, media_type=mt,
+                                    headers={"ETag": etag, "Cache-Control": "public, max-age=86400"})
             except Exception:
                 logger.debug("Jellyfin art proxy failed for item_id=%s", rating_key, exc_info=True)
 
@@ -2523,25 +2545,50 @@ async def get_album_art(rating_key: str):
     if not rating_key.isdigit():
         raise HTTPException(status_code=400, detail="Invalid rating key format")
 
+    cached = _art_cache_get(cache_key)
+    if cached:
+        content, media_type, etag = cached
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "public, max-age=86400"})
+        return Response(content=content, media_type=media_type, headers={"ETag": etag, "Cache-Control": "public, max-age=86400"})
+
     plex_client = get_plex_client()
-    if not plex_client or not plex_client.is_connected():
+    if not plex_client or not await asyncio.to_thread(plex_client.is_connected):
         raise HTTPException(status_code=503, detail="Plex not connected")
 
-    # Get raw thumb path from Plex
+    # Resolve thumb path (track -> album -> artist) so tracks don't 404 on /thumb,
+    # then request a resized 300x300 cover via Plex transcode (small, LRU-cacheable).
+    from urllib.parse import quote
+
+    client = await _get_art_proxy_client()
     thumb_path = await asyncio.to_thread(plex_client.get_thumb_path, rating_key)
     if thumb_path:
         try:
-            client = await _get_art_proxy_client()
-            thumb_url = f"{config.plex.url}{thumb_path}"
-            response = await client.get(
-                thumb_url,
-                headers={"X-Plex-Token": config.plex.token},
+            transcode_url = (
+                f"{config.plex.url}/photo/:/transcode?width=300&height=300&minSize=1&upscale=1"
+                f"&url={quote(thumb_path, safe='')}"
             )
-            if response.status_code == 200:
-                return Response(
-                    content=response.content,
-                    media_type=response.headers.get("content-type", "image/jpeg"),
-                )
+            response = await client.get(transcode_url, headers={"X-Plex-Token": config.plex.token})
+            if response.status_code == 200 and response.content:
+                mt = response.headers.get("content-type", "image/jpeg")
+                etag = _art_cache_put(cache_key, response.content, mt)
+                if request.headers.get("if-none-match") == etag:
+                    return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "public, max-age=86400"})
+                return Response(content=response.content, media_type=mt,
+                                headers={"ETag": etag, "Cache-Control": "public, max-age=86400"})
+        except Exception:
+            logger.debug("Plex art transcode failed for rating_key=%s", rating_key, exc_info=True)
+
+        try:
+            thumb_url = f"{config.plex.url}{thumb_path}"
+            response = await client.get(thumb_url, headers={"X-Plex-Token": config.plex.token})
+            if response.status_code == 200 and response.content:
+                mt = response.headers.get("content-type", "image/jpeg")
+                etag = _art_cache_put(cache_key, response.content, mt)
+                if request.headers.get("if-none-match") == etag:
+                    return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "public, max-age=86400"})
+                return Response(content=response.content, media_type=mt,
+                                headers={"ETag": etag, "Cache-Control": "public, max-age=86400"})
         except Exception:
             logger.debug("Plex art proxy failed for rating_key=%s", rating_key, exc_info=True)
 

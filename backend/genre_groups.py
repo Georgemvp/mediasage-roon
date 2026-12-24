@@ -171,8 +171,28 @@ def is_active() -> bool:
         conn.close()
 
 
+_snapshot_cache: dict[str, Any] = {"key": None, "data": None}
+
+
+def invalidate_cache() -> None:
+    _snapshot_cache["key"] = None
+    _snapshot_cache["data"] = None
+
+
 def snapshot() -> dict[str, Any]:
-    """Groups as the filter panel shows them, with track counts. Tags not grouped yet appear under "Other"."""
+    """Groups as the filter panel shows them, with track counts. Cached until sync or regrouping."""
+    conn = library_cache.ensure_db_initialized()
+    try:
+        st = conn.execute(
+            "SELECT last_sync_at, track_count, genre_hash FROM sync_state WHERE id = 1"
+        ).fetchone()
+        gm_cnt = conn.execute("SELECT COUNT(*) FROM genre_mappings").fetchone()[0]
+        cache_key = (st[0], st[1], st[2], gm_cnt, str(library_cache.DB_PATH)) if st else None
+    finally:
+        conn.close()
+    if cache_key and _snapshot_cache["key"] == cache_key and _snapshot_cache["data"] is not None:
+        return _snapshot_cache["data"]
+
     _, mapping = load()
     members: dict[str, set[str]] = {}
     group_counts: dict[str, int] = {}
@@ -193,7 +213,7 @@ def snapshot() -> dict[str, Any]:
             group_counts[group] = group_counts.get(group, 0) + 1
 
     names = sorted((name for name in members if name != OTHER), key=str.lower) + [OTHER] * (OTHER in members)
-    return {
+    data = {
         "groups": [
             {"name": name, "count": group_counts[name], "genres": _alphabetical(members[name])}
             for name in names
@@ -201,6 +221,10 @@ def snapshot() -> dict[str, Any]:
         "non_genre": _alphabetical(non_genre),
         "untagged": untagged,
     }
+    if cache_key:
+        _snapshot_cache["key"] = cache_key
+        _snapshot_cache["data"] = data
+    return data
 
 
 def expand(group_names: list[Any], groups: list[dict[str, Any]]) -> list[str]:

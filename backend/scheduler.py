@@ -466,6 +466,7 @@ def _refresh(schedule: dict[str, Any], detail: dict[str, Any] | None = None) -> 
         if new_title != schedule["playlist_title"]:
             try:
                 rename(schedule["id"], new_title)
+                schedule["playlist_title"] = new_title
             except Exception as e:
                 logger.warning("Renaming '%s' for the daypart failed: %s", schedule["playlist_title"], e)
     result = media_client.update_playlist(schedule["playlist_id"], rating_keys, "replace", narrative)
@@ -525,8 +526,16 @@ def run_schedule(schedule_id: str) -> str:
     return fields["last_status"]
 
 
+def clear_stale_runs() -> int:
+    """Clear running_since markers left behind by a crash or SIGKILL so schedules resume cleanly on boot."""
+    with _db() as conn:
+        cur = conn.execute("UPDATE schedules SET running_since = NULL WHERE running_since IS NOT NULL")
+        conn.commit()
+        return cur.rowcount
+
+
 def run_due() -> None:
-    """Run every enabled schedule whose time has come, one after another."""
+    """Run every enabled schedule whose time has come, isolating errors per schedule."""
     if library_cache.get_sync_progress()["is_syncing"]:
         return  # Wait for the library; due schedules run at the next check
     with _db() as conn:
@@ -536,4 +545,11 @@ def run_due() -> None:
         ).fetchall()
     for row in due:
         if claim(row["id"], only_if_due=True):
-            run_schedule(row["id"])
+            try:
+                run_schedule(row["id"])
+            except Exception:
+                logger.exception("Unexpected error in scheduled run %s", row["id"])
+                try:
+                    _write(row["id"], {"running_since": None})
+                except Exception:
+                    pass

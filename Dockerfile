@@ -3,7 +3,10 @@ FROM python:3.14.3-slim
 ARG VERSION=dev
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    APP_VERSION=${VERSION}
+    APP_VERSION=${VERSION} \
+    OPENBLAS_NUM_THREADS=3 \
+    OMP_NUM_THREADS=3 \
+    MALLOC_ARENA_MAX=2
 
 WORKDIR /app
 
@@ -28,9 +31,9 @@ EXPOSE 5765
 # Switch to non-root user
 USER mediasageappuser
 
-# Healthcheck
-HEALTHCHECK --interval=30s --timeout=30s --start-period=5s --retries=3 \
-  CMD python -c "import urllib.request; import sys; code = urllib.request.urlopen('http://localhost:5765/api/health').getcode(); sys.exit(0 if code == 200 else 1)"
+# Healthcheck (fast non-blocking liveness endpoint)
+HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
+  CMD python -c "import urllib.request; import sys; code = urllib.request.urlopen('http://localhost:5765/api/livez', timeout=5).getcode(); sys.exit(0 if code == 200 else 1)"
 
-# Run the application
-CMD ["sh", "-c", "uvicorn backend.main:app --host 0.0.0.0 --port 5765 --workers ${UVICORN_WORKERS:-1}"]
+# Run the application (exec so SIGTERM reaches uvicorn directly)
+CMD ["sh", "-c", "exec uvicorn backend.main:app --host 0.0.0.0 --port 5765 --workers ${UVICORN_WORKERS:-1}"]

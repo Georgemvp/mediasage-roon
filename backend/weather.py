@@ -14,15 +14,18 @@ import logging
 import os
 import threading
 import time
+import urllib.parse
 import urllib.request
 from datetime import date, datetime
 from typing import Any
+
+from backend.config import local_tz
 
 logger = logging.getLogger(__name__)
 
 URL = ("https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
        "&hourly=temperature_2m,precipitation,weather_code,cloud_cover,wind_speed_10m"
-       "&timezone=Europe%2FAmsterdam&forecast_days=8")
+       "&timezone={tz}&forecast_days=8")
 CACHE_S = 1800
 
 # WMO weather codes -> (English, Dutch)
@@ -58,8 +61,9 @@ def _fetch() -> dict[str, Any] | None:
         if _cache["data"] and time.time() - _cache["t"] < CACHE_S:
             return _cache["data"]
     lat, lon = _location()
+    tz_param = urllib.parse.quote(str(local_tz()), safe="")
     try:
-        with urllib.request.urlopen(URL.format(lat=lat, lon=lon), timeout=10) as r:
+        with urllib.request.urlopen(URL.format(lat=lat, lon=lon, tz=tz_param), timeout=10) as r:
             data = json.load(r)["hourly"]
     except Exception as e:
         logger.warning("Weather forecast unavailable: %s", e)
@@ -127,7 +131,7 @@ def for_moment(day: date, start: int, end: int, when: str) -> tuple[str, dict[st
 
 def for_now(now: datetime | None = None) -> tuple[str, dict[str, Any] | None]:
     """The coming hours (a playlist made to play right away)."""
-    now = now or datetime.now()
+    now = now or datetime.now(local_tz())
     start = now.hour
     end = min(24, start + 6)
     return for_moment(now.date(), start, end, "the next few hours")

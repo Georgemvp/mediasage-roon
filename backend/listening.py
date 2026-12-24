@@ -99,13 +99,19 @@ def _ensure(conn) -> None:
     """)
 
 
+_ensured_dbs: set[str] = set()
+
+
 def _conn():
     conn = library_cache.ensure_db_initialized()
-    _ensure(conn)
-    if "mbid" not in {row[1] for row in conn.execute("PRAGMA table_info(listens)")}:
-        conn.execute("ALTER TABLE listens ADD COLUMN mbid TEXT")
-    if "backfill_done" not in {row[1] for row in conn.execute("PRAGMA table_info(listen_sync)")}:
-        conn.execute("ALTER TABLE listen_sync ADD COLUMN backfill_done INTEGER")
+    key = str(library_cache.DB_PATH)
+    if key not in _ensured_dbs:
+        _ensure(conn)
+        if "mbid" not in {row[1] for row in conn.execute("PRAGMA table_info(listens)")}:
+            conn.execute("ALTER TABLE listens ADD COLUMN mbid TEXT")
+        if "backfill_done" not in {row[1] for row in conn.execute("PRAGMA table_info(listen_sync)")}:
+            conn.execute("ALTER TABLE listen_sync ADD COLUMN backfill_done INTEGER")
+        _ensured_dbs.add(key)
     return conn
 
 
@@ -114,27 +120,44 @@ def _conn():
 # =============================================================================
 
 
+def _parse_reset_in(header_val: str | None, default: float = 5.0) -> float:
+    try:
+        return max(1.0, min(60.0, float(header_val)))
+    except (TypeError, ValueError):
+        return default
+
+
 def _fetch(max_ts: int | None, client: httpx.Client, count: int = 100) -> list[dict[str, Any]]:
     params: dict[str, Any] = {"count": count}
     if max_ts:
         params["max_ts"] = max_ts
-    for attempt in range(2):
-        r = client.get(f"{API}/user/{user()}/listens", params=params)
-        if r.status_code == 429:  # rate limited (a first sync reads many pages): wait for the window to reset
-            time.sleep(min(30, int(r.headers.get("X-RateLimit-Reset-In") or 10)))
+    for attempt in range(3):
+        try:
             r = client.get(f"{API}/user/{user()}/listens", params=params)
-        if r.status_code >= 500 and attempt == 0:  # ListenBrainz has short hiccups; one retry is enough
-            time.sleep(2)
+        except (httpx.TimeoutException, httpx.TransportError):
+            if attempt == 2:
+                raise
+            time.sleep(min(10.0, (2 ** attempt) * 1.5))
+            continue
+        if r.status_code == 429 and attempt < 2:  # rate limited (a first sync reads many pages)
+            time.sleep(_parse_reset_in(r.headers.get("X-RateLimit-Reset-In"), 10.0))
+            continue
+        if r.status_code >= 500 and attempt < 2:  # ListenBrainz has short hiccups
+            time.sleep(min(10.0, (2 ** attempt) * 1.5))
             continue
         r.raise_for_status()
-        if int(r.headers.get("X-RateLimit-Remaining") or 10) <= 1:
-            time.sleep(min(30, int(r.headers.get("X-RateLimit-Reset-In") or 5)))
+        try:
+            rem = float(r.headers.get("X-RateLimit-Remaining") or 10)
+        except (TypeError, ValueError):
+            rem = 10.0
+        if rem <= 1:
+            time.sleep(_parse_reset_in(r.headers.get("X-RateLimit-Reset-In"), 5.0))
         try:
             return r.json().get("payload", {}).get("listens", [])
         except ValueError:  # now and then a 200 arrives with an empty or cut-off body
-            if attempt:
+            if attempt == 2:
                 raise
-            time.sleep(2)
+            time.sleep(min(10.0, (2 ** attempt) * 1.5))
     return []
 
 
@@ -281,6 +304,11 @@ def backfill(pages: int = BACKFILL_PAGES) -> dict[str, Any]:
         if done and done[0]:
             return {"success": True, "skipped": "done"}
         max_ts, got, reached_start = oldest, 0, False
+        idx_conn = _conn()
+        try:
+            index = _library_index(idx_conn)
+        finally:
+            idx_conn.close()
         with httpx.Client(timeout=30, headers={"User-Agent": "MediaSage"}) as client:
             for _ in range(pages):
                 page = _fetch(max_ts, client, count=1000)
@@ -290,7 +318,6 @@ def backfill(pages: int = BACKFILL_PAGES) -> dict[str, Any]:
                 rows = _rows(page)
                 conn = _conn()
                 try:
-                    index = _library_index(conn)
                     conn.executemany(
                         "INSERT OR IGNORE INTO listens (listened_at, artist, title, duration_ms, rating_key, mbid) "
                         "VALUES (?, ?, ?, ?, ?, ?)", [(ts, a, t, d, match_key(index, a, t, m), m) for ts, a, t, d, m in rows])
@@ -531,10 +558,11 @@ def banned(schedule_id: str | None = None) -> list[str]:
         conn.close()
 
 
-def feedback() -> tuple[dict[str, float], set[str]]:
+def feedback(schedule_id: str | None = None) -> tuple[dict[str, float], set[str]]:
     """(score adjustment per track, tracks to leave out). Plays add a little, skips subtract more."""
+    bans = set(banned(schedule_id))
     if not enabled():
-        return {}, set(banned())
+        return {}, bans
     conn = _conn()
     try:
         plays = Counter(dict(conn.execute(
@@ -546,15 +574,27 @@ def feedback() -> tuple[dict[str, float], set[str]]:
             (int(time.time()) - RECENT_DAYS * 86400,))}
     finally:
         conn.close()
+    # Include direct Roon skips alongside scheduled playlist skips
+    roon_skips: Counter = Counter()
+    try:
+        from backend import roon_plays
+
+        for _, rk, outcome, _, _ in roon_plays.plays(int(time.time()) - PLAYS_DAYS * 86400):
+            if rk and outcome == "skipped":
+                roon_skips[rk] += 1
+    except Exception as e:
+        logger.debug("Direct Roon skips unavailable for feedback: %s", e)
+    all_skips = skips + roon_skips
     scores: dict[str, float] = {}
-    leave_out = set(recent) | set(banned())
-    for key in set(plays) | set(skips):
-        p, s = plays.get(key, 0), skips.get(key, 0)
+    leave_out = set(recent) | bans
+    completed = roon_completed()
+    for key in set(plays) | set(all_skips):
+        p, s = plays.get(key, 0) + completed.get(key, 0), all_skips.get(key, 0)
         if s >= 2 and s > p:
             leave_out.add(key)
-        scores[key] = PLAYED_BONUS * min(p, 4) - 1.0 * s
+        scores[key] = PLAYED_BONUS * min(plays.get(key, 0), 4) - 1.0 * s
     # Played to the end in Roon: a stronger yes than a scrobble (which only needs half the track)
-    for key, n in roon_completed().items():
+    for key, n in completed.items():
         scores[key] = scores.get(key, 0) + COMPLETED_BONUS * min(n, 3)
     return scores, leave_out
 
@@ -594,16 +634,11 @@ def moment_artists(weekday: int | None, daypart: str | None, days: int = 120, li
 
 
 def library_track(artist: str, title: str) -> dict[str, str] | None:
-    """The library track a Roon title is, with its album (for the artwork)."""
-    conn = _conn()
-    try:
-        # Roon joins artists with " / "; the library has the first one
-        index = _library_index(conn)
-        key = match_key(index, artist, title) or match_key(index, artist.split(" / ")[0], title)
-        row = key and conn.execute("SELECT parent_rating_key FROM tracks WHERE rating_key = ?", (key,)).fetchone()
-        return {"rating_key": key, "album_key": row[0]} if row else None
-    finally:
-        conn.close()
+    """The library track a Roon title is, with its album (for the artwork). Uses indexed SQL lookup."""
+    hit = library_cache.match_track_key(artist, title)
+    if not hit and " / " in artist:
+        hit = library_cache.match_track_key(artist.split(" / ")[0], title)
+    return hit
 
 
 SAME_LISTEN = 20 * 60  # a Roon play and a scrobble of the same track this close together are one listen

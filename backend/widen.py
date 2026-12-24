@@ -44,9 +44,24 @@ def widen(pool: list[Any], everything: list[Any], names: list[str]) -> tuple[lis
 
 def bonuses(tagged: set[str], tracks: list[Any], names: list[str]) -> dict[str, float]:
     """rating_key -> bonus for tracks with the genre tag, by an artist who has such a track, or by a named artist."""
-    fits = {simplify_string(n) for n in names} | {simplify_string(t.artist) for t in tracks if t.rating_key in tagged}
-    fits -= {"", simplify_string("Various Artists")}
-    found = {t.rating_key: BONUS for t in tracks if t.rating_key in tagged or simplify_string(t.artist) in fits}
+    from backend import audio
+
+    excluded = {"", simplify_string("Various Artists"), audio.primary_artist("Various Artists")}
+
+    def keys_for(artist: str) -> set[str]:
+        return {simplify_string(artist), audio.primary_artist(artist)} - excluded
+
+    fits: set[str] = set()
+    for n in names:
+        fits |= keys_for(n)
+    for t in tracks:
+        if t.rating_key in tagged:
+            fits |= keys_for(t.artist)
+    found = {
+        t.rating_key: BONUS
+        for t in tracks
+        if t.rating_key in tagged or bool(keys_for(t.artist) & fits)
+    }
     logger.info("Beyond the genre tags: %d tagged, %d artists named, %d of %d tracks get a bonus",
                 len(tagged), len(names), len(found), len(tracks))
     return found

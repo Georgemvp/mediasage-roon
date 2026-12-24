@@ -284,8 +284,8 @@ def rank_pool(
 
     scored = [t for t in pool if scores.get(t.rating_key, 0) > 0]
     want_scored = min(len(scored), int(round(limit * (1 - explore))))
-    # Random tie-break inside a score; a small jitter lets close scores mix
-    scored.sort(key=lambda t: scores[t.rating_key] + rng.random() * 0.9, reverse=True)
+    # Random tie-break inside a score; reduced jitter (0.45) keeps strong signals like LB recs decisive
+    scored.sort(key=lambda t: scores[t.rating_key] + rng.random() * 0.45, reverse=True)
     picked = scored[:want_scored]
     chosen = {t.rating_key for t in picked}
     rest = [t for t in pool if t.rating_key not in chosen]
@@ -386,34 +386,43 @@ def order_by_flow(
     hoods: dict[str, set[str]] | None = None, emb: dict[tuple[str, str], float] | None = None,
     feats: dict[str, dict] | None = None, arc: str | None = None, wave: float = 0.0,
 ) -> list[Any]:
-    """Greedy path: each next track is the closest remaining one, counting rough transitions (tempo, key,
-    energy) and, with an energy arc, how far a track's energy is from where the arc wants to be.
-
-    Without an arc the AI's opener stays first; with one, the opener is the track whose energy fits the start.
-    """
+    """Flow optimization: CLAP/Plex distance + Camelot/BPM/energy transitions + hybrid energy arc
+    + integrated artist-spacing penalty, refined with single-track relocations and 2-opt reversals."""
     if len(tracks) < 3 or (not moods and not sonic and not hoods and not emb and not feats):
         return list(tracks)
     sonic = sonic or {}
     feats = feats or {}
-    erank = audio.energy_rank({k: f["energy"] for k, f in feats.items()
-                               if f.get("energy") is not None and k in {t.rating_key for t in tracks}})
-    use_arc = arc in audio.ARCS and len(erank) >= max(3, len(tracks) // 2)
+    raw_energy = {k: f["energy"] for k, f in feats.items()
+                  if f.get("energy") is not None and k in {t.rating_key for t in tracks}}
+    erank = audio.energy_rank(raw_energy)
+    # Hybrid energy target: 50% absolute energy + 50% within-playlist rank so calm lists aren't falsely stretched
+    ehybrid = {k: 0.5 * raw_energy[k] + 0.5 * erank[k] for k in erank}
+    use_arc = arc in audio.ARCS and len(ehybrid) >= max(3, len(tracks) // 2)
     n = len(tracks)
 
     def arc_cost(key: str, position: int) -> float:
-        if not use_arc or key not in erank:
+        if not use_arc or key not in ehybrid:
             return 0.0
-        return audio.ARC_WEIGHT * abs(erank[key] - audio.wave_target(arc, position / max(n - 1, 1), position, wave))
+        return audio.ARC_WEIGHT * abs(ehybrid[key] - audio.wave_target(arc, position / max(n - 1, 1), position, wave))
 
     keys = [t.rating_key for t in tracks]
+    artists = [audio.primary_artist(getattr(t, "artist", "") or "") for t in tracks]
+    multi_artist = len(set(a for a in artists if a)) > 1
     step = [[0.0 if i == j else _distance(a, b, moods, sonic, hoods, emb)
-             + audio.transition_penalty(feats.get(a), feats.get(b)) for j, b in enumerate(keys)]
+             + (0.0 if wave > 0.15 else audio.transition_penalty(feats.get(a), feats.get(b)))
+             + (2.5 if multi_artist and artists[i] and artists[i] == artists[j] else 0.0)
+             for j, b in enumerate(keys)]
             for i, a in enumerate(keys)]
     fit = [[arc_cost(k, p) for p in range(n)] for k in keys]
 
     def total(order: list[int]) -> float:
-        return (sum(fit[i][p] for p, i in enumerate(order))
+        cost = (sum(fit[i][p] for p, i in enumerate(order))
                 + sum(step[a][b] for a, b in zip(order, order[1:])))
+        if multi_artist:
+            for a, c in zip(order, order[2:]):
+                if artists[a] and artists[a] == artists[c]:
+                    cost += 0.6
+        return cost
 
     # Greedy start: each next track is the cheapest step from the last one
     remaining = list(range(n))
@@ -426,8 +435,7 @@ def order_by_flow(
         order.append(nxt)
         remaining.remove(nxt)
 
-    # Then move single tracks elsewhere while that lowers the total, so no outlier is stranded at the end.
-    # Without an arc the AI's opener stays first.
+    # Local search: single-track relocations + 2-opt segment reversals
     lo = 0 if use_arc else 1
     best = total(order)
     for _ in range(20):
@@ -438,6 +446,12 @@ def order_by_flow(
                     continue
                 trial = order[:i] + order[i + 1:]
                 trial.insert(j, order[i])
+                cost = total(trial)
+                if cost < best - 1e-9:
+                    order, best, improved = trial, cost, True
+        for i in range(lo, n - 1):
+            for j in range(i + 2, n + 1):
+                trial = order[:i] + order[i:j][::-1] + order[j:]
                 cost = total(trial)
                 if cost < best - 1e-9:
                     order, best, improved = trial, cost, True

@@ -25,6 +25,7 @@
     --spacing-md: 16px;
     --spacing-lg: 24px;
     --spacing-xl: 32px;
+    --font-size-xs: 0.75rem;
 
     /* Border Radius */
     --radius: 6px;
@@ -3947,3 +3948,396 @@ body.no-scroll {
 }
 .journey-section h3 { margin-bottom: 0.25rem; }
 .journey-section #journey-end { margin: 1rem 0; }
+
+/* ==========================================================================
+   Roon Now Playing Bar, Sound Badges, Energy Chart, Track Actions,
+   Special Mixes, Schedule Drawers, Insights, Presets & Accessibility
+   ========================================================================== */
+
+:where(button, a, input, select, textarea, [tabindex="0"]):focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+.history-card:focus-within .history-card-delete {
+    opacity: 1;
+}
+
+.roon-now-bar {
+    background: var(--bg-secondary);
+    border-bottom: 1px solid var(--border);
+    padding: 8px 16px;
+}
+
+.roon-now-inner {
+    max-width: 1120px;
+    margin: 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+
+.roon-now-art {
+    width: 36px;
+    height: 36px;
+    border-radius: var(--radius-sm);
+    object-fit: cover;
+    flex-shrink: 0;
+}
+
+.roon-now-art--empty {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--bg-tertiary);
+    color: var(--text-secondary);
+}
+
+.roon-now-meta {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    flex: 1;
+}
+
+.roon-now-title {
+    font-weight: 600;
+    font-size: 0.9rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.roon-now-sub {
+    font-size: var(--font-size-xs);
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.roon-now-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.btn-icon-sm {
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 4px 8px;
+    min-width: 30px;
+    min-height: 30px;
+    cursor: pointer;
+    font-size: 0.85rem;
+}
+
+.btn-icon-sm:hover {
+    background: var(--bg-hover);
+    border-color: var(--accent);
+}
+
+.roon-shuffle-row {
+    margin-bottom: 12px;
+}
+
+.prompt-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.presets-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 8px;
+}
+
+.presets-label {
+    font-size: var(--font-size-xs);
+    color: var(--text-secondary);
+    margin-right: 4px;
+}
+
+.preset-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+}
+
+.preset-delete {
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    padding: 2px 4px;
+    font-size: 0.9rem;
+}
+
+.preset-delete:hover {
+    color: var(--error);
+}
+
+.listening-ideas-bar {
+    margin-bottom: 8px;
+}
+
+.prompt-pill--idea {
+    border-color: rgba(229, 160, 13, 0.35);
+}
+
+.journey-options {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    flex-wrap: wrap;
+    margin: 12px 0;
+}
+
+.context-checkboxes {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 10px;
+}
+
+.energy-chart {
+    margin-top: 10px;
+    padding: 8px 10px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+}
+
+.energy-chart-label {
+    display: block;
+    font-size: var(--font-size-xs);
+    color: var(--text-secondary);
+    margin-bottom: 4px;
+}
+
+.energy-chart-svg {
+    width: 100%;
+    height: 48px;
+    display: block;
+}
+
+.track-sound-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 3px;
+}
+
+.sound-badge {
+    display: inline-block;
+    font-size: 0.7rem;
+    padding: 1px 6px;
+    border-radius: var(--radius-full);
+    background: var(--bg-tertiary);
+    color: var(--text-secondary);
+    border: 1px solid var(--border);
+}
+
+.playlist-track--pinned {
+    border-left: 3px solid var(--accent);
+}
+
+.playlist-track.dragging {
+    opacity: 0.5;
+}
+
+.track-actions {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    margin-left: auto;
+    flex-shrink: 0;
+}
+
+.track-action-btn {
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--text-secondary);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    padding: 3px 5px;
+    font-size: 0.8rem;
+    min-width: 26px;
+    min-height: 26px;
+}
+
+.track-action-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+}
+
+.track-action-btn.active {
+    color: var(--accent);
+    border-color: var(--accent);
+}
+
+.track-action-btn:disabled {
+    opacity: 0.3;
+    cursor: default;
+}
+
+.step-loading-cancel {
+    margin-top: 16px;
+}
+
+.special-mixes-panel {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 12px;
+    margin-bottom: 16px;
+}
+
+.special-mix-card {
+    background: var(--bg-secondary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.special-mix-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.schedule-drawer {
+    margin-top: 10px;
+    padding: 10px;
+    background: var(--bg-primary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.drawer-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 0.82rem;
+    color: var(--text-secondary);
+    padding: 4px 0;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.drawer-row--track {
+    align-items: flex-start;
+}
+
+.drawer-track-main {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+    flex: 1;
+}
+
+.drawer-track-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+
+.drawer-track-reason {
+    color: var(--text-primary);
+    font-size: 0.82rem;
+}
+
+.drawer-track-votes {
+    display: flex;
+    gap: 4px;
+    flex-shrink: 0;
+}
+
+.modal-card--wide {
+    max-width: 760px;
+    width: 94vw;
+}
+
+.insights-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 12px;
+    margin-bottom: 16px;
+}
+
+.insights-card {
+    background: var(--bg-primary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 12px;
+}
+
+.insights-card h3 {
+    margin: 0 0 6px;
+    font-size: 0.9rem;
+    color: var(--accent);
+}
+
+.insights-big {
+    font-size: 1.4rem;
+    font-weight: 700;
+    margin: 0 0 4px;
+}
+
+.sparkline-svg {
+    width: 100%;
+    height: 44px;
+    margin-top: 6px;
+    display: block;
+}
+
+.insights-section {
+    margin-bottom: 14px;
+}
+
+.insights-section h3 {
+    font-size: 0.9rem;
+    margin: 0 0 8px;
+}
+
+.insights-actions {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 12px;
+}
+
+@media (pointer: coarse) {
+    .track-action-btn,
+    .btn-icon-sm,
+    .prompt-shuffle,
+    .modal-close {
+        min-width: 40px;
+        min-height: 40px;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .spinner,
+    .step-progress-item.active .step-progress-icon,
+    .history-card,
+    .success-ring-progress,
+    .confirming {
+        animation: none !important;
+        transition-duration: 0.01ms !important;
+    }
+}

@@ -1,6 +1,22 @@
 /**
- * MediaSage - Frontend Application
+ * MediaSage - Frontend Application (Vanilla ES module, zero build step)
  */
+import { safeArtUrl } from './js/api.js';
+import { abortAllStreams, abortStream } from './js/sse.js';
+import { initRoon, isRoonConnected, openRoonPicker } from './js/roon.js';
+import {
+    buildScheduleExtraActions,
+    formatScheduleFrequency,
+    handleScheduleExtraClick,
+    initSchedulesPanel,
+    renderSpecialMixesMount,
+} from './js/schedules.js';
+import { initInsights, openInsightsModal, renderPromptIdeasBar } from './js/insights.js';
+import { promptAndSavePreset, renderPresetsBar } from './js/presets.js';
+
+let _errorToastTimer = null;
+let _successToastTimer = null;
+let _loadResultSeq = 0;
 
 // =============================================================================
 // Focus Management (Accessibility)
@@ -233,7 +249,8 @@ function restoreGenreSelection(store) {
     let saved = null;
     try { saved = JSON.parse(localStorage.getItem('mediasage-genres')); } catch (e) { /* ignore */ }
     const selectable = new Set(selectableGenres());
-    const genres = (saved?.genres || []).filter(name => selectable.has(name));
+    const savedList = Array.isArray(saved?.genres) ? saved.genres : [];
+    const genres = savedList.filter(name => selectable.has(name));
     store.selectedGenres = genres.length ? genres : [...selectable];
     store.includeUntagged = false;
 }
@@ -283,9 +300,10 @@ function artPlaceholderHtml(artist, large = false) {
 }
 
 function trackArtHtml(track) {
-    if (track.art_url) {
-        return `<img class="track-art" src="${escapeHtml(track.art_url)}"
-                     alt="${escapeHtml(track.album)}" loading="lazy"
+    const safeUrl = safeArtUrl(track.art_url);
+    if (safeUrl) {
+        return `<img class="track-art" src="${escapeHtml(safeUrl)}"
+                     alt="${escapeHtml(track.album)}" width="48" height="48" loading="lazy" decoding="async"
                      data-artist="${escapeHtml(track.artist || '')}"
                      onerror="this.outerHTML=artPlaceholderHtml(this.dataset.artist)">`;
     }
@@ -307,6 +325,9 @@ async function apiCall(endpoint, options = {}) {
         throw new Error(detail || error.error || 'Request failed');
     }
 
+    if (response.status === 204 || response.headers.get('content-length') === '0') {
+        return null;
+    }
     return response.json();
 }
 
@@ -445,10 +466,15 @@ function generatePlaylistStream(request, onProgress, onComplete, onError) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(request),
         signal: currentAbortController.signal,
-    }).then(response => {
+    }).then(async response => {
         if (!response.ok) {
             clearTimeoutHandler();
-            throw new Error(`HTTP ${response.status}`);
+            let detail = `HTTP ${response.status}`;
+            try {
+                const err = await response.json();
+                detail = err?.detail || err?.message || detail;
+            } catch { /* ignore */ }
+            throw new Error(detail);
         }
 
         const reader = response.body.getReader();
@@ -466,19 +492,15 @@ function generatePlaylistStream(request, onProgress, onComplete, onError) {
 
                 // Decode and add to buffer (even if done, to flush any remaining)
                 buffer += decoder.decode(value, { stream: !done });
-                const lines = buffer.split('\n');
+                const lines = buffer.split(/\r?\n/);
                 buffer = lines.pop(); // Keep incomplete line in buffer
 
-                // SSE parsing: accumulate data until blank line signals end of event.
-                // This prevents failures when large data lines are split across chunks.
-                // See: https://html.spec.whatwg.org/multipage/server-sent-events.html
                 for (const line of lines) {
-                    if (line.startsWith('event: ')) {
-                        currentEvent = line.slice(7);
+                    if (line.startsWith('event:')) {
+                        currentEvent = line.slice(6).trim();
                         currentData = '';
-                    } else if (line.startsWith('data: ')) {
-                        // Accumulate data (SSE can have multiple data: lines per event)
-                        currentData += line.slice(6);
+                    } else if (line.startsWith('data:')) {
+                        currentData += line.slice(5).replace(/^ /, '');
                     } else if (line === '' && currentEvent && currentData) {
                         // Blank line = end of SSE event, now parse complete data
                         try {
@@ -514,7 +536,10 @@ function generatePlaylistStream(request, onProgress, onComplete, onError) {
                                 onComplete(completeData);
                             } else if (currentEvent === 'error') {
                                 clearTimeoutHandler();
+                                completed = true;
                                 onError(new Error(data.message));
+                                try { reader.cancel(); } catch { /* ignore */ }
+                                return;
                             }
                         } catch (e) {
                             console.error('[MediaSage] Failed to parse SSE event:', currentEvent, e);
@@ -540,6 +565,8 @@ function generatePlaylistStream(request, onProgress, onComplete, onError) {
                         };
                         state.pendingTracks = [];
                         onComplete(syntheticComplete);
+                    } else if (!completed) {
+                        onError(new Error('Connection closed before playlist completed. Please try again.'));
                     }
                     return;
                 }
@@ -699,8 +726,10 @@ function navigateTo(view, mode) {
 }
 
 async function loadSavedResult(resultId) {
+    const seq = ++_loadResultSeq;
     try {
         const data = await apiCall(`/results/${encodeURIComponent(resultId)}`);
+        if (seq !== _loadResultSeq) return;
 
         if (data.type === 'album_recommendation') {
             // Populate recommend state from snapshot
@@ -1775,42 +1804,130 @@ function closeBottomSheet() {
     focusManager.closeModal(sheet);
 }
 
+function renderEnergyArcChart(tracks) {
+    const el = document.getElementById('results-energy-chart');
+    if (!el) return;
+    const pts = tracks
+        .map((t, i) => ({ i, e: state.trackSound?.[t.rating_key]?.energy }))
+        .filter((p) => typeof p.e === 'number');
+    if (pts.length < 3) {
+        el.classList.add('hidden');
+        el.innerHTML = '';
+        return;
+    }
+    const w = 420;
+    const h = 48;
+    const maxI = Math.max(1, tracks.length - 1);
+    const coords = pts.map((p) => `${((p.i / maxI) * w).toFixed(1)},${(h - 6 - p.e * (h - 12)).toFixed(1)}`).join(' ');
+    const area = `0,${h} ${coords} ${w},${h}`;
+    el.classList.remove('hidden');
+    el.innerHTML = `
+        <span class="energy-chart-label">Energieverloop</span>
+        <svg viewBox="0 0 ${w} ${h}" class="energy-chart-svg" preserveAspectRatio="none" aria-hidden="true">
+            <polygon points="${area}" fill="rgba(229,160,13,0.16)"/>
+            <polyline points="${coords}" fill="none" stroke="var(--accent, #e5a00d)" stroke-width="2"/>
+        </svg>
+    `;
+}
+
+function updateRegenPinnedButton() {
+    const btn = document.getElementById('regen-pinned-btn');
+    if (!btn) return;
+    const pinnedCount = state.pinnedKeys?.size || 0;
+    const swapCount = state.excludedSwapKeys?.size || 0;
+    const show = state.playlist.length > 0 && (pinnedCount > 0 || swapCount > 0);
+    btn.classList.toggle('hidden', !show);
+    if (show) {
+        const parts = [];
+        if (pinnedCount) parts.push(`${pinnedCount} vast`);
+        if (swapCount) parts.push(`${swapCount} wissel`);
+        btn.textContent = `Ververs lijst (${parts.join(', ')})`;
+    }
+}
+
+async function loadTrackSoundForPlaylist() {
+    const keys = state.playlist.map((t) => t.rating_key).filter((k) => /^\d+$/.test(String(k)));
+    if (!keys.length) return;
+    try {
+        const data = await apiCall(`/tracks/sound?keys=${encodeURIComponent(keys.join(','))}`);
+        state.trackSound = data?.tracks || {};
+        renderEnergyArcChart(state.playlist);
+        document.querySelectorAll('#playlist-tracks .playlist-track').forEach((el) => {
+            const rk = el.dataset.ratingKey;
+            const slot = el.querySelector('.track-sound-badges');
+            if (!slot) return;
+            const s = state.trackSound[rk];
+            if (!s) { slot.innerHTML = ''; return; }
+            slot.innerHTML = [
+                s.bpm ? `<span class="sound-badge">${escapeHtml(String(s.bpm))} bpm</span>` : '',
+                s.camelot ? `<span class="sound-badge">${escapeHtml(s.camelot)}</span>` : '',
+                typeof s.energy === 'number' ? `<span class="sound-badge" title="Energie">E:${Math.round(s.energy * 100)}</span>` : '',
+            ].join('');
+        });
+    } catch {
+        // optional enhancement
+    }
+}
+
 function updatePlaylist() {
+    if (!state.pinnedKeys) state.pinnedKeys = new Set();
+    if (!state.excludedSwapKeys) state.excludedSwapKeys = new Set();
+    if (!state.trackSound) state.trackSound = {};
+
     // Render narrative box
     renderNarrativeBox();
     renderResultsPrompt();
+    updateRegenPinnedButton();
+
+    const roonBtn = document.getElementById('play-roon-btn');
+    if (roonBtn) roonBtn.classList.toggle('hidden', !isRoonConnected() || state.playlist.length === 0);
 
     const container = document.getElementById('playlist-tracks');
-    container.innerHTML = state.playlist.map((track, index) => `
-        <div class="playlist-track" role="option" tabindex="0"
-             data-rating-key="${escapeHtml(track.rating_key)}"
-             aria-selected="false"
+    container.innerHTML = state.playlist.map((track, index) => {
+        const rk = escapeHtml(track.rating_key);
+        const pinned = state.pinnedKeys.has(track.rating_key);
+        const s = state.trackSound[track.rating_key];
+        const badges = s ? [
+            s.bpm ? `<span class="sound-badge">${escapeHtml(String(s.bpm))} bpm</span>` : '',
+            s.camelot ? `<span class="sound-badge">${escapeHtml(s.camelot)}</span>` : '',
+            typeof s.energy === 'number' ? `<span class="sound-badge">E:${Math.round(s.energy * 100)}</span>` : '',
+        ].join('') : '';
+        return `
+        <div class="playlist-track ${pinned ? 'playlist-track--pinned' : ''}" role="listitem" tabindex="0"
+             draggable="true" data-index="${index}"
+             data-rating-key="${rk}"
              aria-label="${escapeHtml(track.title)} by ${escapeHtml(track.artist)}">
             <span class="track-number">${index + 1}</span>
             ${trackArtHtml(track)}
             <div class="track-info">
                 <div class="track-title">${escapeHtml(track.title)}</div>
                 <div class="track-artist">${escapeHtml(track.artist)} - ${escapeHtml(track.album)}</div>
+                <div class="track-sound-badges">${badges}</div>
             </div>
-            <button class="track-remove" tabindex="0" data-rating-key="${escapeHtml(track.rating_key)}"
-                    aria-label="Remove ${escapeHtml(track.title)}">&times;</button>
-        </div>
-    `).join('');
+            <div class="track-actions">
+                <button type="button" class="track-action-btn ${pinned ? 'active' : ''}" data-action="pin" data-rating-key="${rk}" aria-pressed="${pinned}" aria-label="Pin track">&#128204;</button>
+                <button type="button" class="track-action-btn" data-action="swap" data-rating-key="${rk}" aria-label="Swap this track">&#8635;</button>
+                <button type="button" class="track-action-btn" data-action="up" data-rating-key="${rk}" aria-label="Favorite track">&#128077;</button>
+                <button type="button" class="track-action-btn" data-action="down" data-rating-key="${rk}" aria-label="Ban track">&#128078;</button>
+                <button type="button" class="track-action-btn" data-action="move-up" data-rating-key="${rk}" aria-label="Move track up" ${index === 0 ? 'disabled' : ''}>&#8593;</button>
+                <button type="button" class="track-action-btn" data-action="move-down" data-rating-key="${rk}" aria-label="Move track down" ${index === state.playlist.length - 1 ? 'disabled' : ''}>&#8595;</button>
+                <button type="button" class="track-remove" data-rating-key="${rk}" aria-label="Remove ${escapeHtml(track.title)}">&times;</button>
+            </div>
+        </div>`;
+    }).join('');
 
-    // Click handlers: desktop = select track, mobile = open bottom sheet
+    let dragIndex = -1;
     container.querySelectorAll('.playlist-track').forEach(trackEl => {
         trackEl.addEventListener('click', (e) => {
-            if (e.target.closest('.track-remove')) return;
+            if (e.target.closest('.track-remove, .track-action-btn')) return;
             if (isMobileView()) {
                 openBottomSheet(trackEl.dataset.ratingKey);
             } else {
                 selectTrack(trackEl.dataset.ratingKey);
             }
         });
-
-        // Keyboard: Enter/Space to select
         trackEl.addEventListener('keydown', (e) => {
-            if (e.target.closest('.track-remove')) return;
+            if (e.target.closest('.track-remove, .track-action-btn')) return;
             if (e.key === 'Enter' || e.key === ' ') {
                 e.preventDefault();
                 if (isMobileView()) {
@@ -1820,7 +1937,32 @@ function updatePlaylist() {
                 }
             }
         });
+        trackEl.addEventListener('dragstart', (e) => {
+            dragIndex = Number(trackEl.dataset.index);
+            trackEl.classList.add('dragging');
+            if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+        });
+        trackEl.addEventListener('dragend', () => {
+            trackEl.classList.remove('dragging');
+            dragIndex = -1;
+        });
+        trackEl.addEventListener('dragover', (e) => {
+            e.preventDefault();
+        });
+        trackEl.addEventListener('drop', (e) => {
+            e.preventDefault();
+            const toIndex = Number(trackEl.dataset.index);
+            if (dragIndex < 0 || toIndex < 0 || dragIndex === toIndex) return;
+            const [moved] = state.playlist.splice(dragIndex, 1);
+            state.playlist.splice(toIndex, 0, moved);
+            updatePlaylist();
+        });
     });
+
+    renderEnergyArcChart(state.playlist);
+    if (state.playlist.length && !Object.keys(state.trackSound).length) {
+        loadTrackSoundForPlaylist();
+    }
 
     // Auto-select: restore previous selection or pick first track (desktop)
     if (!isMobileView() && state.playlist.length > 0) {
@@ -1836,10 +1978,7 @@ function updatePlaylist() {
         showTrackReason(null);
     }
 
-    // Update footer
     updateResultsFooter();
-
-    // Update playlist name input
     document.getElementById('playlist-name-input').value = state.playlistName;
 }
 
@@ -2440,10 +2579,12 @@ function showError(message) {
     messageEl.textContent = message;
     toast.classList.remove('hidden');
 
-    setTimeout(() => hideError(), 5000);
+    clearTimeout(_errorToastTimer);
+    _errorToastTimer = setTimeout(() => hideError(), 5000);
 }
 
 function hideError() {
+    clearTimeout(_errorToastTimer);
     document.getElementById('error-toast').classList.add('hidden');
 }
 
@@ -2454,21 +2595,29 @@ function showSuccess(message) {
     messageEl.textContent = message;
     toast.classList.remove('hidden');
 
-    setTimeout(() => hideSuccess(), 3000);
+    clearTimeout(_successToastTimer);
+    _successToastTimer = setTimeout(() => hideSuccess(), 3000);
 }
 
 function hideSuccess() {
+    clearTimeout(_successToastTimer);
     document.getElementById('success-toast').classList.add('hidden');
 }
 
 function showSuccessModal(name, trackCount, playlistUrl, playlistId = null, roon = null) {
     offerSchedule('schedule-after-save-btn', playlistId, name);
+    const roonAfter = document.getElementById('roon-after-save-btn');
+    if (roonAfter) {
+        const showRoon = isRoonConnected() && (!roon || roon.written);
+        roonAfter.classList.toggle('hidden', !showRoon);
+        roonAfter.dataset.title = name;
+    }
     const modal = document.getElementById('success-modal');
     const summary = document.getElementById('success-modal-summary');
     const openBtn = document.getElementById('open-in-plex-btn');
 
-    summary.textContent = `"${name}" with ${trackCount} track${trackCount !== 1 ? 's' : ''} has been added to your Plex library.`;
-    // Fork addition: the playlist is also written for Roon when ROON_PLAYLIST_DIR is set
+    const serverName = state.config?.media_server === 'jellyfin' ? 'Jellyfin' : 'Plex';
+    summary.textContent = `"${name}" with ${trackCount} track${trackCount !== 1 ? 's' : ''} has been added to your ${serverName} library.`;
     if (roon) {
         summary.textContent += roon.written ? ' It is in Roon too.' : ` Writing it for Roon failed: ${roon.error || 'unknown error'}.`;
     }
@@ -2476,6 +2625,9 @@ function showSuccessModal(name, trackCount, playlistUrl, playlistId = null, roon
     if (playlistUrl) {
         openBtn.href = playlistUrl;
         openBtn.style.display = '';
+        if (openBtn.firstChild && openBtn.firstChild.nodeType === 3) {
+            openBtn.firstChild.textContent = `Open in ${serverName} `;
+        }
     } else {
         openBtn.style.display = 'none';
     }
@@ -2520,6 +2672,22 @@ function resetPlaylistState() {
     state.userRequest = '';
     state.refinement = [];
     state.selectedTrackKey = null;
+    state.journeyEnd = null;
+    state.seasonal = 'subtle';
+    state.energyArc = 'auto';
+    state.useWeather = true;
+    state.momentAuto = true;
+    state.pinnedKeys = new Set();
+    state.excludedSwapKeys = new Set();
+    state.trackSound = {};
+    const seasonalEl = document.getElementById('seasonal-select');
+    if (seasonalEl) seasonalEl.value = 'subtle';
+    const arcEl = document.getElementById('energy-arc-select');
+    if (arcEl) arcEl.value = 'auto';
+    const wEl = document.getElementById('use-weather-checkbox');
+    if (wEl) wEl.checked = true;
+    const mEl = document.getElementById('moment-auto-checkbox');
+    if (mEl) mEl.checked = true;
     document.getElementById('prompt-input').value = '';
     updateStep();
 }
@@ -2976,30 +3144,71 @@ function setupEventListeners() {
     document.getElementById('use-prompt-btn').addEventListener('click', useResultsPrompt);
 
     document.getElementById('back-to-filters-btn').addEventListener('click', () => {
-        state.step = 'filters';
+        if (state.mode === 'seed' && state.availableGenres.length === 0) {
+            state.step = 'dimensions';
+        } else {
+            state.step = 'filters';
+        }
         updateStep();
     });
 
-    // Remove track (with selection management)
-    document.getElementById('playlist-tracks').addEventListener('click', e => {
+    // Playlist track actions (remove, pin, swap, thumbs up/down, move up/down)
+    document.getElementById('playlist-tracks').addEventListener('click', async e => {
         const removeBtn = e.target.closest('.track-remove');
-        if (!removeBtn) return;
-
-        const ratingKey = removeBtn.dataset.ratingKey;
-        const removedIndex = state.playlist.findIndex(t => t.rating_key === ratingKey);
-        state.playlist = state.playlist.filter(t => t.rating_key !== ratingKey);
-
-        // If removed track was selected, auto-select next or first
-        if (state.selectedTrackKey === ratingKey) {
-            if (state.playlist.length > 0) {
-                const nextIndex = Math.min(removedIndex, state.playlist.length - 1);
-                state.selectedTrackKey = state.playlist[nextIndex].rating_key;
-            } else {
-                state.selectedTrackKey = null;
+        if (removeBtn) {
+            const ratingKey = removeBtn.dataset.ratingKey;
+            const removedIndex = state.playlist.findIndex(t => t.rating_key === ratingKey);
+            state.playlist = state.playlist.filter(t => t.rating_key !== ratingKey);
+            state.pinnedKeys?.delete(ratingKey);
+            if (state.selectedTrackKey === ratingKey) {
+                state.selectedTrackKey = state.playlist.length > 0
+                    ? state.playlist[Math.min(removedIndex, state.playlist.length - 1)].rating_key
+                    : null;
+            }
+            updatePlaylist();
+            return;
+        }
+        const actBtn = e.target.closest('.track-action-btn');
+        if (!actBtn) return;
+        const rk = actBtn.dataset.ratingKey;
+        const action = actBtn.dataset.action;
+        if (!state.pinnedKeys) state.pinnedKeys = new Set();
+        if (!state.excludedSwapKeys) state.excludedSwapKeys = new Set();
+        if (action === 'pin') {
+            if (state.pinnedKeys.has(rk)) state.pinnedKeys.delete(rk);
+            else state.pinnedKeys.add(rk);
+            updatePlaylist();
+        } else if (action === 'swap') {
+            state.excludedSwapKeys.add(rk);
+            state.pinnedKeys.delete(rk);
+            state.playlist = state.playlist.filter(t => t.rating_key !== rk);
+            updatePlaylist();
+            showSuccess('Track gemarkeerd om te wisselen — klik "Ververs lijst"');
+        } else if (action === 'up' || action === 'down') {
+            try {
+                await apiCall('/feedback', {
+                    method: 'POST',
+                    body: JSON.stringify({ rating_key: rk, vote: action }),
+                });
+                if (action === 'down') {
+                    state.excludedSwapKeys.add(rk);
+                    state.pinnedKeys.delete(rk);
+                    state.playlist = state.playlist.filter(t => t.rating_key !== rk);
+                    updatePlaylist();
+                }
+                showSuccess(action === 'up' ? 'Gemarkeerd als favoriet (5★)' : 'Geband en verwijderd');
+            } catch (err) {
+                showError(err.message);
+            }
+        } else if (action === 'move-up' || action === 'move-down') {
+            const idx = state.playlist.findIndex(t => t.rating_key === rk);
+            const target = action === 'move-up' ? idx - 1 : idx + 1;
+            if (idx >= 0 && target >= 0 && target < state.playlist.length) {
+                const [moved] = state.playlist.splice(idx, 1);
+                state.playlist.splice(target, 0, moved);
+                updatePlaylist();
             }
         }
-
-        updatePlaylist();
     });
 
     // Save playlist
@@ -3119,18 +3328,25 @@ function setupEventListeners() {
         });
         content.addEventListener('touchend', (e) => {
             const touchEndY = e.changedTouches[0].clientY;
-            if (touchEndY - touchStartY > 50) {
+            if (content.scrollTop <= 0 && touchEndY - touchStartY > 50) {
                 closeBottomSheet();
             }
         });
     }
 
-    // Escape key dismisses the topmost visible modal
+    // Escape key dismisses the topmost visible modal or dropdown
     document.addEventListener('keydown', (e) => {
         if (e.key !== 'Escape') return;
+        const saveDropdown = document.getElementById('save-mode-dropdown');
+        if (saveDropdown && !saveDropdown.classList.contains('hidden')) {
+            saveDropdown.classList.add('hidden');
+            document.getElementById('save-mode-dropdown-btn')?.setAttribute('aria-expanded', 'false');
+            return;
+        }
         const modals = [
             { id: 'playlist-restart-modal', dismiss: dismissPlaylistRestartModal },
             { id: 'rec-restart-modal', dismiss: dismissRecRestartModal },
+            { id: 'schedule-modal', dismiss: dismissScheduleModal },
             { id: 'play-choice-modal', dismiss: dismissPlayChoice },
             { id: 'client-picker-modal', dismiss: dismissClientPicker },
             { id: 'play-success-modal', dismiss: dismissPlaySuccess },
@@ -3245,13 +3461,8 @@ function renderSearchResults(tracks) {
 }
 
 async function selectSeedTrack(ratingKey, tracks) {
-    // Check if services are configured before proceeding
     if (!state.config?.plex_connected) {
         showError(`Connect to ${mediaServerLabel()} in Settings first`);
-        return;
-    }
-    if (!state.config?.llm_configured) {
-        showError('Configure an LLM provider in Settings to analyze tracks');
         return;
     }
 
@@ -3263,6 +3474,17 @@ async function selectSeedTrack(ratingKey, tracks) {
     // Reset session costs for new flow
     state.sessionTokens = 0;
     state.sessionCost = 0;
+
+    // Journey works purely on CLAP sound vectors even without an LLM configured
+    if (!state.config?.llm_configured) {
+        state.dimensions = [];
+        state.selectedDimensions = [];
+        renderSeedTrack();
+        renderDimensions();
+        state.step = 'dimensions';
+        updateStep();
+        return;
+    }
 
     const stepLoader = showTimedStepLoading([
         { id: 'metadata', text: 'Loading track metadata...', status: 'active' },
@@ -3354,6 +3576,7 @@ async function handleContinueToFilters() {
     }
 
     state.additionalNotes = document.getElementById('additional-notes-input').value.trim();
+    resetJourney(); // Never let a leftover journey destination hijack normal seed generation
     setLoading(true, 'Loading library data...');
 
     try {
@@ -3436,13 +3659,15 @@ function selectJourneyEnd(track) {
     document.getElementById('journey-btn').hidden = false;
 }
 
-async function handleGenerate() {
-    if (state.mode !== 'prompt' && state.journeyEnd && state.seedTrack) {
+async function handleGenerate(opts = {}) {
+    if (state.mode !== 'prompt' && state.journeyEnd && state.seedTrack && !opts.keepKeys?.length) {
+        const jCount = Number(document.getElementById('journey-track-count')?.value) || state.trackCount || 25;
+        const jLive = document.getElementById('journey-exclude-live')?.checked ?? true;
         return runGeneration({
             start_key: state.seedTrack.rating_key,
             end_key: state.journeyEnd.rating_key,
-            track_count: state.trackCount || 25,
-            exclude_live: state.excludeLive ?? true,
+            track_count: jCount,
+            exclude_live: jLive,
         });
     }
     // All selected = no filter (avoids excluding untagged tracks)
@@ -3455,8 +3680,13 @@ async function handleGenerate() {
         exclude_live: state.excludeLive,
         min_rating: state.minRating,
         max_tracks_to_ai: state.maxTracksToAI,
-        seasonal: state.seasonal,
+        seasonal: document.getElementById('seasonal-select')?.value || state.seasonal || 'subtle',
+        energy_arc: document.getElementById('energy-arc-select')?.value || state.energyArc || 'auto',
+        use_weather: document.getElementById('use-weather-checkbox')?.checked ?? true,
+        moment_auto: document.getElementById('moment-auto-checkbox')?.checked ?? true,
     };
+    if (opts.keepKeys?.length) request.keep_keys = opts.keepKeys;
+    if (opts.leaveOutKeys?.length) request.leave_out_keys = opts.leaveOutKeys;
 
     if (state.mode === 'prompt') {
         request.prompt = state.prompt;
@@ -4221,11 +4451,8 @@ function formatMoney(amount) {
 }
 
 function describeSchedule(schedule) {
-    const when = schedule.frequency === 'weekly'
-        ? `Every ${SCHEDULE_WEEKDAYS[schedule.weekday]}`
-        : 'Every day';
     const zone = schedule.timezone === browserTimezone() ? '' : ` (${schedule.timezone})`;
-    return `${when} at ${formatHour(schedule.hour)}${zone}`;
+    return `${formatScheduleFrequency(schedule)}${zone}`;
 }
 
 /** Show a success modal's schedule button if the playlist just saved can be scheduled. */
@@ -4371,6 +4598,7 @@ function renderSchedules() {
                     <button class="btn btn-secondary btn-sm" data-action="toggle">${schedule.enabled ? 'Pause' : 'Resume'}</button>
                     <button class="btn btn-secondary btn-sm" data-action="run" ${schedule.is_running ? 'disabled' : ''}>${escapeHtml(runLabel)}</button>
                     <button class="btn btn-secondary btn-sm" data-action="delete">Delete</button>
+                    ${buildScheduleExtraActions(schedule)}
                 </div>
             </div>`;
     }).join('');
@@ -4385,6 +4613,7 @@ async function loadSchedules() {
         return;
     }
     resetScheduleConfirm();
+    renderSpecialMixesMount(document.getElementById('schedules-list')?.parentElement);
     renderSchedules();
     // Follow a running refresh until it finishes
     if (state.view === 'settings' && state.schedules.schedules.some(s => s.is_running)) {
@@ -4463,9 +4692,10 @@ function setupScheduleEventListeners() {
         });
     }
 
-    document.getElementById('schedules-list').addEventListener('click', (e) => {
-        const btn = e.target.closest('button[data-action]');
+    document.getElementById('schedules-list').addEventListener('click', async (e) => {
         const item = e.target.closest('.schedule-item');
+        if (await handleScheduleExtraClick(e.target, item)) return;
+        const btn = e.target.closest('button[data-action]');
         if (btn && item) handleScheduleAction(item.dataset.scheduleId, btn.dataset.action, btn);
     });
 }
@@ -5527,9 +5757,6 @@ function showTimedStepLoading(steps, intervalMs = 2000) {
     return {
         finish() {
             clearInterval(timerId);
-            for (let i = stepIndex + 1; i < stepIds.length; i++) {
-                updateStepProgress(stepIds[i]);
-            }
             hideStepLoading();
         }
     };
@@ -5599,7 +5826,7 @@ function renderRecResults() {
                 ${artHtml}
                 <div class="rec-primary-pitch">
                     <div class="rec-pitch-album-title">${escapeHtml(primary.album)}</div>
-                    <div class="rec-pitch-artist">${escapeHtml(primary.artist)}${primary.year ? ` (${primary.year})` : ''}</div>
+                    <div class="rec-pitch-artist">${escapeHtml(primary.artist)}${primary.year ? ` (${escapeHtml(String(primary.year))})` : ''}</div>
                     ${pitch.hook ? `<div class="rec-pitch-hook">${escapeHtml(pitch.hook)}</div>` : ''}
                     ${pitch.context ? `
                         <div class="rec-pitch-section">
@@ -5618,7 +5845,8 @@ function renderRecResults() {
                         </div>` : ''}
                     <div class="rec-primary-actions">
                         ${primary.track_rating_keys?.length ? `
-                            <button class="btn btn-primary rec-play-btn" data-rating-keys="${escapeHtml(primary.track_rating_keys.join(','))}">&#9654; Play Now</button>
+                            ${state.config?.media_server !== 'jellyfin' ? `<button class="btn btn-primary rec-play-btn" data-rating-keys="${escapeHtml(primary.track_rating_keys.join(','))}">&#9654; Play Now</button>` : ''}
+                            ${isRoonConnected() ? `<button type="button" class="btn btn-secondary rec-roon-btn" data-artist="${escapeHtml(primary.artist)}" data-album="${escapeHtml(primary.album)}">&#9835; Play on Roon</button>` : ''}
                             <button class="btn btn-secondary rec-save-btn" data-album="${escapeHtml(primary.album)}" data-artist="${escapeHtml(primary.artist)}" data-rating-keys="${escapeHtml(primary.track_rating_keys.join(','))}" data-pitch="${escapeHtml(pitch.full_text || '')}">Save to Playlist</button>
                         ` : ''}
                         ${state.rec.sessionId ? `
@@ -5647,10 +5875,11 @@ function renderRecResults() {
                         ${artHtml}
                         <div class="rec-secondary-info">
                             <div class="rec-secondary-title">${escapeHtml(rec.album)}</div>
-                            <div class="rec-secondary-artist">${escapeHtml(rec.artist)}${rec.year ? ` (${rec.year})` : ''}</div>
+                            <div class="rec-secondary-artist">${escapeHtml(rec.artist)}${rec.year ? ` (${escapeHtml(String(rec.year))})` : ''}</div>
                             ${rec.track_rating_keys?.length ? `
                                 <div class="rec-secondary-actions">
-                                    <button class="btn btn-secondary btn-sm rec-play-btn" data-rating-keys="${escapeHtml(rec.track_rating_keys.join(','))}">&#9654; Play</button>
+                                    ${state.config?.media_server !== 'jellyfin' ? `<button class="btn btn-secondary btn-sm rec-play-btn" data-rating-keys="${escapeHtml(rec.track_rating_keys.join(','))}">&#9654; Play</button>` : ''}
+                                    ${isRoonConnected() ? `<button type="button" class="btn btn-secondary btn-sm rec-roon-btn" data-artist="${escapeHtml(rec.artist)}" data-album="${escapeHtml(rec.album)}">Roon</button>` : ''}
                                     <button class="btn btn-secondary btn-sm rec-save-btn" data-album="${escapeHtml(rec.album)}" data-artist="${escapeHtml(rec.artist)}" data-rating-keys="${escapeHtml(rec.track_rating_keys.join(','))}" data-pitch="${escapeHtml(rec.pitch?.full_text || '')}">Save</button>
                                 </div>
                             ` : ''}
@@ -5702,6 +5931,8 @@ function resetRecState() {
     // Preserve mode and familiarityPref; clear filter info banner
     const infoBanner = document.getElementById('rec-filter-info');
     if (infoBanner) infoBanner.classList.add('hidden');
+    const recInput = document.getElementById('rec-prompt-input');
+    if (recInput) recInput.value = '';
     renderRecFilterChips();
     updateRecStep();
 }
@@ -5879,6 +6110,12 @@ function setupRecEventListeners() {
     // Playlist restart confirmation modal buttons
     document.getElementById('playlist-restart-confirm')?.addEventListener('click', () => {
         const navHash = pendingNavHash;
+        if (currentAbortController) {
+            currentAbortController.abort();
+            currentAbortController = null;
+        }
+        abortAllStreams();
+        hideStepLoading();
         dismissPlaylistRestartModal();
         setLoading(false);
         resetPlaylistState();
@@ -5893,6 +6130,15 @@ function setupRecEventListeners() {
 }
 
 function handleRecResultAction(e) {
+    const roonBtn = e.target.closest('.rec-roon-btn');
+    if (roonBtn) {
+        openRoonPicker({
+            artist: roonBtn.dataset.artist,
+            album: roonBtn.dataset.album,
+            label: `${roonBtn.dataset.artist} — ${roonBtn.dataset.album}`,
+        });
+        return;
+    }
     const playBtn = e.target.closest('.rec-play-btn');
     if (playBtn) {
         const keys = playBtn.dataset.ratingKeys.split(',');
@@ -5944,6 +6190,7 @@ const SETUP_AI_HINTS = {
     gemini: 'Get a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>',
     anthropic: 'Get a key at <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener">console.anthropic.com</a>',
     openai: 'Get a key at <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener">platform.openai.com</a>',
+    mistral: 'Get a key at <a href="https://console.mistral.ai/api-keys" target="_blank" rel="noopener">console.mistral.ai/api-keys</a>',
     ollama: 'Make sure Ollama is running on your network',
     custom: 'Any OpenAI-compatible API endpoint',
 };
@@ -6327,28 +6574,100 @@ document.addEventListener('DOMContentLoaded', async () => {
     // macOS + Safari: by default, Tab only focuses form inputs and elements
     // with explicit tabindex — buttons, links, and other native controls are
     // skipped. Observe the DOM and add tabindex="0" to any button or link
-    // that lacks one, making them keyboard-navigable regardless of the
-    // system "Keyboard navigation" preference.
-    const ensureTabIndex = (root) => {
-        root.querySelectorAll('button:not([tabindex]), a[href]:not([tabindex])').forEach(el => {
-            el.setAttribute('tabindex', '0');
-        });
-    };
-    ensureTabIndex(document);
-    let tabIndexPending = false;
-    new MutationObserver(() => {
-        if (!tabIndexPending) {
-            tabIndexPending = true;
-            requestAnimationFrame(() => {
-                ensureTabIndex(document.body);
-                tabIndexPending = false;
-            });
-        }
-    }).observe(document.body, { childList: true, subtree: true });
-
+    // Removed global document.body MutationObserver (native <button>/<a> are already keyboard focusable)
     setupEventListeners();
     setupRecEventListeners();
     setupHistoryEventListeners();
+
+    // Wire new ES module controls (Roon, Insights, Schedules, Presets, Pin/Swap regen, Loading Cancel)
+    const toastFn = (msg, kind) => (kind === 'error' ? showError(msg) : showSuccess(msg));
+    initRoon({
+        onToast: toastFn,
+        onSeedFromTrack: (track) => {
+            state.view = 'create';
+            state.mode = 'seed';
+            updateView();
+            updateMode();
+            selectSeedTrack(track.rating_key, [track]);
+        },
+    });
+    initInsights({
+        onToast: toastFn,
+        onUsePrompt: (promptText) => {
+            state.view = 'create';
+            state.mode = 'prompt';
+            state.step = 'input';
+            updateView();
+            updateMode();
+            updateStep();
+            const input = document.getElementById('prompt-input');
+            if (input) input.value = promptText;
+        },
+    });
+    initSchedulesPanel({ onToast: toastFn, onRefreshList: loadSchedules });
+
+    document.getElementById('nav-insights-btn')?.addEventListener('click', openInsightsModal);
+    document.getElementById('play-roon-btn')?.addEventListener('click', () => {
+        openRoonPicker({ title: state.playlistName || state.playlistTitle, label: state.playlistName || state.playlistTitle });
+    });
+    document.getElementById('roon-after-save-btn')?.addEventListener('click', (e) => {
+        const title = e.currentTarget.dataset.title || state.playlistName;
+        openRoonPicker({ title, label: title });
+    });
+    document.getElementById('regen-pinned-btn')?.addEventListener('click', () => {
+        handleGenerate({
+            keepKeys: [...(state.pinnedKeys || [])],
+            leaveOutKeys: [...(state.excludedSwapKeys || [])],
+        });
+    });
+    document.getElementById('step-loading-cancel-btn')?.addEventListener('click', () => {
+        if (currentAbortController) {
+            currentAbortController.abort();
+            currentAbortController = null;
+        }
+        abortStream('playlist');
+        abortStream('recommend');
+        hideStepLoading();
+        showSuccess('Genereren geannuleerd');
+    });
+    const refreshPresets = () => renderPresetsBar(document.getElementById('presets-bar'), {
+        onToast: toastFn,
+        onApply: (preset) => {
+            const input = document.getElementById('prompt-input');
+            if (input) input.value = preset.prompt;
+            if (preset.filters?.seasonal) {
+                state.seasonal = preset.filters.seasonal;
+                const el = document.getElementById('seasonal-select');
+                if (el) el.value = preset.filters.seasonal;
+            }
+            if (preset.filters?.energy_arc) {
+                state.energyArc = preset.filters.energy_arc;
+                const el = document.getElementById('energy-arc-select');
+                if (el) el.value = preset.filters.energy_arc;
+            }
+            showSuccess(`Preset "${preset.name}" geladen`);
+        },
+    });
+    document.getElementById('save-preset-btn')?.addEventListener('click', () => {
+        const p = document.getElementById('prompt-input')?.value || '';
+        promptAndSavePreset(p, {
+            seasonal: document.getElementById('seasonal-select')?.value || 'subtle',
+            energy_arc: document.getElementById('energy-arc-select')?.value || 'auto',
+        }, { onSaved: refreshPresets, onToast: toastFn });
+    });
+    document.getElementById('listening-ideas-bar')?.addEventListener('click', (e) => {
+        const idea = e.target.closest('[data-idea-prompt]');
+        if (idea) {
+            const input = document.getElementById('prompt-input');
+            if (input) input.value = idea.dataset.ideaPrompt;
+        }
+    });
+    refreshPresets();
+    renderPromptIdeasBar(document.getElementById('listening-ideas-bar'));
+    document.addEventListener('mediasage:roon-status', () => {
+        const roonBtn = document.getElementById('play-roon-btn');
+        if (roonBtn) roonBtn.classList.toggle('hidden', !isRoonConnected() || state.playlist.length === 0);
+    });
     state.view = viewFromHash();
     state.mode = modeFromHash();
     if (!location.hash) {

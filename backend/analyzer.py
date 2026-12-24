@@ -132,10 +132,12 @@ Available decades in their library:
 Suggest genres and decades from the available options that best match the user's request."""
 
     # Call LLM
-    response = llm_client.analyze(analysis_prompt, PROMPT_ANALYSIS_SYSTEM)
+    response = llm_client.analyze(analysis_prompt, PROMPT_ANALYSIS_SYSTEM, json_mode=True)
 
     # Parse response
     data = llm_client.parse_json_response(response)
+    if not isinstance(data, dict):
+        raise ValueError("LLM returned invalid prompt analysis format (expected JSON object)")
 
     # Filter suggestions to only include available options
     available_genre_names = {g.name for g in available_genres}
@@ -195,10 +197,12 @@ Genres: {", ".join(track.genres) if track.genres else "Unknown"}
 Identify 5-7 specific musical dimensions that make this track distinctive."""
 
     # Call LLM
-    response = llm_client.analyze(analysis_prompt, TRACK_ANALYSIS_SYSTEM)
+    response = llm_client.analyze(analysis_prompt, TRACK_ANALYSIS_SYSTEM, json_mode=True)
 
     # Parse response
     data = llm_client.parse_json_response(response)
+    if not isinstance(data, dict):
+        raise ValueError("LLM returned invalid track analysis format (expected JSON object)")
 
     dimensions = [
         Dimension(
