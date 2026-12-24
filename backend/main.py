@@ -99,8 +99,8 @@ from backend.models import (
 from backend.plex_client import PlexClient as PlexClientInstance, get_plex_client, init_plex_client
 from backend.jellyfin_client import JellyfinClient, get_jellyfin_client, init_jellyfin_client
 from backend import (
-    audio, covers, dayparts, genre_groups, lb_recs, library_cache, listening, roon_control, roon_export, scheduler, seasons,
-    sonic, taste, weather,
+    audio, balance, covers, dayparts, genre_groups, lb_recs, library_cache, listening, roon_control, roon_export, scheduler,
+    seasons, sonic, taste, weather,
 )
 from backend.model_catalog import CATALOG_BY_ID, MODEL_CATALOG
 from backend.llm_client import (
@@ -1138,7 +1138,7 @@ def _listening_overview() -> dict[str, Any]:
 
 class FeedbackRequest(BaseModel):
     rating_key: str
-    vote: Literal["down", "up", "clear"]
+    vote: Literal["down", "up", "clear", "allow"]  # allow: takes back a "down" and leaves the rating alone
     schedule_id: str | None = None  # down: never again in this schedule's playlist (empty: in none)
     remove_now: bool = True          # down: also take it out of the playlist right away
 
@@ -1162,6 +1162,8 @@ async def track_feedback(request: FeedbackRequest) -> dict:
             raise HTTPException(status_code=400, detail="Rating needs Plex")
         await asyncio.to_thread(media_client.rate_track, request.rating_key, 10)
         library_cache.set_user_rating(request.rating_key, 10)
+    elif request.vote == "allow":
+        listening.unban(request.rating_key, request.schedule_id or "*")
     else:
         listening.unban(request.rating_key, request.schedule_id or "*")
         if media_client and hasattr(media_client, "rate_track"):
@@ -1208,17 +1210,27 @@ async def schedule_tracks(schedule_id: str) -> dict:
         reasons = scheduler.latest_reasons(schedule_id)
         banned = set(listening.banned(schedule_id))
         ratings = library_cache.user_ratings(keys)
+        last = runlog.read("runs", 1, schedule_id=schedule_id)
+        # Heard before or new: as it was when the track was picked. Once you have heard it, it is no longer new.
+        picked = {t.get("rating_key"): t for t in last[0].get("tracks") or []} if last else {}
+        unknown = [k for k in keys if "group" not in picked.get(k, {})]
+        try:
+            described = balance.describe(unknown) if unknown else {}
+        except Exception as e:
+            logger.warning("Familiar or new per track unavailable: %s", e)
+            described = {}
         tracks = []
         for key in keys:
             f = feats.get(key) or {}
+            known = {**described.get(key, {}), **picked.get(key, {})}
             tracks.append({
                 "rating_key": key, "reason": reasons.get(key, ""),
                 **_sound(f),
                 "heard": key in heard, "skipped": key in skipped, "banned": key in banned,
                 "favourite": (ratings.get(key) or 0) >= 8,
+                "group": known.get("group"), "taste": known.get("taste"),
             })
         arc = (schedule["request"] or {}).get("energy_arc", "auto")
-        last = runlog.read("runs", 1, schedule_id=schedule_id)
         if last:
             arc = next((st.get("arc") for st in last[0].get("stages", []) if st.get("stage") == "flow"), arc) or "none"
         return {"tracks": tracks, "arc": arc}

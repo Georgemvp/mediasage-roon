@@ -79,25 +79,39 @@ def findings(skips: dict[str, dict[str, dict]]) -> list[dict]:
             pooled = total_s / total_n
             se = math.sqrt(pooled * (1 - pooled) * (1 / r["n"] + 1 / rest_n)) if 0 < pooled < 1 else 0
             if se and abs((p1 - p2) / se) >= 2:
-                out.append({"dimension": dim, "group": name, "skip_rate": round(p1, 3), "others": round(p2, 3),
-                            "n": r["n"], "z": round((p1 - p2) / se, 1)})
+                f = {"dimension": dim, "group": name, "skip_rate": round(p1, 3), "others": round(p2, 3),
+                     "n": r["n"], "z": round((p1 - p2) / se, 1)}
+                out.append({**f, "text": finding_text(f)})
     return sorted(out, key=lambda f: -abs(f["z"]))
 
 
+GROUP_TEXT = {
+    "position": {"start": "Het begin van een playlist", "middle": "Het midden van een playlist",
+                 "end": "Het einde van een playlist"},
+    "energy": {"low": "Rustige nummers", "mid": "Nummers met gemiddelde energie", "high": "Energieke nummers",
+               "very high": "De meest energieke nummers"},
+    "tempo": {"<85": "Langzame nummers (onder 85 bpm)", "85-110": "Nummers van 85 tot 110 bpm",
+              "110-130": "Nummers van 110 tot 130 bpm", "130+": "Snelle nummers (boven 130 bpm)"},
+    "arc": {"build": "Playlists die opbouwen", "peak": "Playlists die naar een piek gaan",
+            "high": "Playlists met veel energie", "steady": "Gelijkmatige playlists",
+            "wind_down": "Playlists die afbouwen", "none": "Playlists zonder energieboog"},
+    "shape": {"wave": "Golvende energie", "smooth": "Vloeiende energie"},
+    "listenbrainz": {"recommended": "Aanraders van ListenBrainz", "other": "Nummers zonder ListenBrainz-aanrader"},
+    "taste": {"far": "Nummers verder van je smaak", "near": "Nummers dicht bij je smaak",
+              "closest": "Nummers die het best bij je smaak passen"},
+    "familiar": {"heard": "Nummers die je al kende", "artist": "Nieuwe nummers van bekende artiesten",
+                 "new": "Nummers van nieuwe artiesten"},
+}
+
+
 def finding_text(f: dict) -> str:
-    """Dutch one-liner for the weekly push."""
-    dims = {"position": "op deze plek in de lijst", "energy": "met deze energie", "tempo": "met dit tempo",
-            "arc": "met deze energieboog", "moment": "in dit dagdeel", "shape": "met deze energielijn",
-            "listenbrainz": "ListenBrainz-aanbeveling of niet", "taste": "volgens het smaakmodel",
-            "familiar": "bekend of nieuw"}
-    groups = {"wave": "golvende energie", "smooth": "vloeiende energie", "recommended": "aanbevolen nummers",
-              "other": "niet-aanbevolen nummers", "far": "nummers verder van je smaak",
-              "near": "nummers dicht bij je smaak", "closest": "nummers die het best bij je smaak passen",
-              "heard": "nummers die je al kende", "artist": "nieuwe nummers van bekende artiesten",
-              "new": "nummers van nieuwe artiesten"}
-    more = f["skip_rate"] > f["others"]
-    return (f"{groups.get(f['group'], f['group'])} ({dims.get(f['dimension'], f['dimension'])}) sla je {'vaker' if more else 'minder vaak'} "
-            f"over: {round(100 * f['skip_rate'])}% tegen {round(100 * f['others'])}% (n={f['n']}).")
+    """Dutch one-liner for the weekly push and MacStatus."""
+    group = str(f["group"])
+    name = GROUP_TEXT.get(f["dimension"], {}).get(group) or group.capitalize()
+    if f["dimension"] == "moment":
+        name = "Playlists zonder dagdeel" if group == "none" else f"Playlists voor de {group}"
+    return (f"{name} sla je {'vaker' if f['skip_rate'] > f['others'] else 'minder vaak'} over: "
+            f"{round(100 * f['skip_rate'])}% tegen {round(100 * f['others'])}% bij de rest ({f['n']} nummers).")
 
 
 def analyse(d: Path, days: int) -> dict:

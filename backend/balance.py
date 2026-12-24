@@ -90,6 +90,32 @@ def groups(tracks: Iterable[Any]) -> dict[str, str]:
             for t in tracks}
 
 
+def describe(keys: list[str]) -> dict[str, dict[str, Any]]:
+    """rating_key -> its group, its place in your taste (0 furthest to 1 closest) and whether you gave it a heart.
+    What is not known is left out, so an app can show what there is."""
+    from types import SimpleNamespace
+
+    from backend import taste
+
+    rows = library_cache.get_tracks_by_keys(keys)
+    group = groups([SimpleNamespace(rating_key=r["rating_key"], artist=r["artist"], title=r["title"]) for r in rows])
+    try:
+        places = taste.ranks()[0]
+    except Exception as e:
+        logger.warning("Place in the taste unavailable: %s", e)
+        places = {}
+    ratings = library_cache.user_ratings([r["rating_key"] for r in rows])
+    out: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        key = r["rating_key"]
+        out[key] = {"favourite": (ratings.get(key) or 0) >= 8}
+        if key in group:
+            out[key]["group"] = group[key]
+        if key in places:
+            out[key]["taste"] = round(places[key], 2)
+    return out
+
+
 def own_mix() -> dict[str, float]:
     mix = _history()["mix"]
     total = sum(mix.values())
@@ -155,6 +181,29 @@ def quotas(count: int, share: dict[str, float]) -> dict[str, int]:
 def _names(counter: Counter, names: dict[str, str], n: int, least: int = 3, leave_out: Iterable[str] = ()) -> list[str]:
     skip = set(leave_out)
     return [names[a] for a, c in counter.most_common(n + len(skip)) if c >= least and a not in skip][:n]
+
+
+def artist_albums(names: Iterable[str], days: int = 730) -> dict[str, str]:
+    """Artist -> rating key of their album you played most, for the artwork."""
+    from backend import audio
+
+    wanted = {audio.primary_artist(n): n for n in names}
+    plays: dict[str, Counter] = {}
+    for _, rk, artist, _ in listening.history(int(time.time()) - days * 86400):
+        a = audio.primary_artist(artist or "")
+        if rk and a in wanted:
+            plays.setdefault(a, Counter())[rk] += 1
+    rows = library_cache.get_tracks_by_keys([rk for c in plays.values() for rk, _ in c.most_common(20)])
+    album = {r["rating_key"]: r.get("parent_rating_key") for r in rows}
+    out: dict[str, str] = {}
+    for a, c in plays.items():
+        per: Counter = Counter()
+        for rk, n in c.items():
+            if album.get(rk):
+                per[album[rk]] += n
+        if per:
+            out[wanted[a]] = per.most_common(1)[0][0]
+    return out
 
 
 def profile(now: float | None = None) -> dict[str, list[str]]:

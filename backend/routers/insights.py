@@ -55,9 +55,20 @@ async def taste_profile() -> dict:
     from backend import balance
 
     def build() -> dict:
-        return {**balance.status(), "profile": balance.profile()}
+        who = balance.profile()
+        return {**balance.status(), "profile": who,
+                "albums": balance.artist_albums([*who.get("lately", []), *who.get("favourites", [])])}
 
     return await asyncio.to_thread(build)
+
+
+@router.get("/tracks/taste")
+async def tracks_taste(keys: str = Query(..., max_length=4000)) -> dict:
+    """Per track (comma-separated rating keys): heard before / known artist / new artist, and its place in your taste."""
+    from backend import balance
+
+    wanted = [k for k in keys.split(",") if k.isdigit()][:200]
+    return {"tracks": await asyncio.to_thread(balance.describe, wanted)}
 
 
 @router.get("/tracks/sound")

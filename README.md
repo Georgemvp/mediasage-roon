@@ -665,6 +665,7 @@ Fork additions:
 | `/api/listening/ideas` | GET | Artists to suggest: usual at this moment, lately on repeat, long not heard |
 | `/api/listening/recent` | GET | Last heard tracks and artists of the month (ListenBrainz + Roon, never Plex plays) |
 | `/api/tracks/sound?keys=` | GET | Tempo, key and energy per track |
+| `/api/tracks/taste?keys=` | GET | Per track: heard before, known or new artist, and its place in your taste |
 | `/api/roon/playlist?title=` | GET | The track titles Roon has for a playlist right now (read-only, no zone involved) |
 | `/api/presets` | GET/POST | Saved prompts with their filters |
 | `/api/presets/{id}` | DELETE | Delete a saved prompt |
