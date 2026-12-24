@@ -160,7 +160,7 @@ export async function openInsightsModal() {
                 </div>
             </div>
             ${tasteDetails(taste, balance)}
-            ${findings.length ? `<div class="insights-section"><h3>Opvallende patronen</h3><ul>${findings.slice(0, 4).map((f) => `<li>${escapeHtml(f.dimension)}: <strong>${escapeHtml(f.group)}</strong> (${Math.round(f.skip_rate * 100)}% vs ${Math.round(f.others * 100)}%, n=${f.n})</li>`).join('')}</ul></div>` : ''}
+            ${findings.length ? `<div class="insights-section"><h3>Opvallende patronen</h3><ul>${findings.slice(0, 4).map((f) => `<li>${escapeHtml(f.text || `${f.dimension}: ${f.group}`)}</li>`).join('')}</ul></div>` : ''}
             ${ideaArtists.length ? `<div class="insights-section"><h3>Ideeën uit je luisterhistorie</h3><div class="chip-container">${ideaArtists.map((it) => `<button type="button" class="prompt-pill" data-idea-prompt="${escapeHtml(it.prompt)}">${escapeHtml(it.label)}</button>`).join('')}</div></div>` : ''}
             <div class="insights-actions">
                 <button type="button" class="btn btn-secondary btn-sm" data-sync-moods>Sync Plex Moods</button>

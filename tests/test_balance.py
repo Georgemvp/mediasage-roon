@@ -46,6 +46,47 @@ def test_groups_and_your_own_mix():
     assert balance.own_mix() == {"heard": 0.6, "artist": 0.3, "new": 0.1}
 
 
+def test_what_an_app_can_show_per_track(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from backend import taste
+    from backend.main import app
+
+    now = int(time.time())
+    listen([(now - 9 * DAY + i, "Dire Straits", f"Old {i}") for i in range(120)])
+    conn = library_cache.ensure_db_initialized()
+    conn.executemany("INSERT INTO tracks (rating_key, title, artist, album, user_rating) VALUES (?, ?, ?, 'Album', ?)",
+                     [("1", "Old 1", "Dire Straits", 10), ("2", "Never played", "Dire Straits", None),
+                      ("3", "Song", "Nobody Yet", 4)])
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(taste, "ranks", lambda: ({"1": 0.987, "3": 0.2}, {}))
+    got = TestClient(app).get("/api/tracks/taste?keys=1,2,3,404,x").json()["tracks"]
+    assert got == {"1": {"favourite": True, "group": "heard", "taste": 0.99},
+                   "2": {"favourite": False, "group": "artist"},              # no sound analysis yet: no place
+                   "3": {"favourite": False, "group": "new", "taste": 0.2}}   # unknown keys are left out
+
+    def broken():
+        raise RuntimeError("no model")
+    monkeypatch.setattr(taste, "ranks", broken)
+    assert balance.describe(["1"]) == {"1": {"favourite": True, "group": "heard"}}
+
+
+def test_artwork_is_the_album_you_play_most():
+    now = int(time.time())
+    conn = library_cache.ensure_db_initialized()
+    conn.executemany("INSERT INTO tracks (rating_key, title, artist, album, parent_rating_key) VALUES (?, ?, 'Dire Straits', ?, ?)",
+                     [("1", "So Far Away", "Brothers in Arms", "a1"), ("2", "Sultans of Swing", "Dire Straits", "a2")])
+    conn.commit()
+    conn.close()
+    conn = listening._conn()
+    conn.executemany("INSERT INTO listens (listened_at, rating_key, artist, title) VALUES (?, ?, 'Dire Straits', ?)",
+                     [(now - DAY - i * 500, "2" if i else "1", "Sultans of Swing" if i else "So Far Away") for i in range(4)])
+    conn.commit()
+    conn.close()
+    assert balance.artist_albums(["Dire Straits", "Queen"]) == {"Dire Straits": "a2"}
+
+
 def test_no_history_says_nothing():
     assert balance.groups([track("1", "A", "B")]) == {} and balance.profile_text() == ""
 

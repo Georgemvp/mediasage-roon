@@ -133,3 +133,32 @@ def test_feedback_endpoint(monkeypatch):
     media.rate_track.assert_called_with("7", 10)
     assert listening.banned(s["id"]) == []
     assert client.get(f"/api/schedules/{s['id']}/history").json() == {"runs": []}
+
+
+def test_allow_takes_back_a_ban_and_leaves_the_rating(monkeypatch):
+    from backend import main
+
+    media = MagicMock()
+    monkeypatch.setattr(main, "get_current_media_client", lambda: media)
+    client = TestClient(main.app)
+    assert client.post("/api/feedback", json={"rating_key": "7", "vote": "down"}).status_code == 200
+    assert listening.banned() == ["7"]          # without a schedule: in no playlist at all
+    assert client.post("/api/feedback", json={"rating_key": "7", "vote": "allow"}).status_code == 200
+    assert listening.banned() == []
+    media.rate_track.assert_not_called()
+
+
+def test_a_track_stays_new_after_you_heard_it(monkeypatch, tmp_path):
+    """New or familiar is told as it was when the AI picked the track; older runs without it are worked out."""
+    from backend import balance, main, runlog
+
+    monkeypatch.setenv("LOG_DIR", str(tmp_path / "logs"))
+    s = make_schedule()
+    media = MagicMock()
+    media.get_playlist_track_keys.return_value = ["7", "8"]
+    monkeypatch.setattr(main, "get_current_media_client", lambda: media)
+    monkeypatch.setattr(balance, "describe", lambda keys: {k: {"group": "heard", "taste": 0.5} for k in keys})
+    runlog.write("runs", {"schedule_id": s["id"], "outcome": "ok", "tracks": [
+        {"rating_key": "7", "group": "new", "taste": 0.91}, {"rating_key": "8"}]})
+    tracks = TestClient(main.app).get(f"/api/schedules/{s['id']}/tracks").json()["tracks"]
+    assert [(t["rating_key"], t["group"], t["taste"]) for t in tracks] == [("7", "new", 0.91), ("8", "heard", 0.5)]

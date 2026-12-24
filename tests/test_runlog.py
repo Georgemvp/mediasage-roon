@@ -75,3 +75,4 @@ def test_findings_need_enough_data_and_a_real_difference():
     assert [(x["dimension"], x["group"]) for x in f][0] == ("position", "end")
     assert all(x["group"] != "<85" for x in f)                 # 5 plays: not enough
     assert "vaker" in run_insights.finding_text(f[0])
+    assert f[0]["text"] == run_insights.finding_text(f[0])
