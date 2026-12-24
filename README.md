@@ -1,182 +1,79 @@
-# MediaSage for Plex and Jellyfin
+# MediaSage for Plex, Jellyfin and Roon
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![GHCR](https://img.shields.io/badge/ghcr-ecwilsonaz%2Fmediasage-blue)](https://github.com/ecwilsonaz/mediasage/pkgs/container/mediasage)
 [![Python 3.14+](https://img.shields.io/badge/python-3.14+-blue.svg)](https://www.python.org/downloads/)
 
-> **This is a fork** ([Georgemvp/mediasage-roon](https://github.com/Georgemvp/mediasage-roon)) of
-> [ecwilsonaz/mediasage](https://github.com/ecwilsonaz/mediasage) that adds:
-> - **Roon**: every playlist saved to (or refreshed in) Plex is also written as an M3U8 into a Roon
->   watched folder (`ROON_PLAYLIST_DIR`), so scheduled playlists show up in Roon too. See
->   `backend/roon_export.py`.
-> - **Mistral** as a first-class AI provider (`MISTRAL_API_KEY`).
-> - Prompt analysis without genre groups offers the 30 *most used* genres instead of the first 30
->   alphabetically, and generated playlists no longer play the same artist twice in a row.
->
-> **Sonic-aware generation** (ideas from [MusicSeed](https://musicseed.org/), Plex Pass sonic analysis,
-> `backend/sonic.py`): the per-track Plex moods are cached (refreshed about daily, or
-> `POST /api/moods/sync`); the AI first maps a request to the library's own mood tags and the candidate
-> pool is ranked by them (25% random for discovery) instead of sampled blindly; the AI sees each
-> candidate's moods; a seed track's sonic neighbours (`/nearest`) are favoured; scheduled refreshes skip
-> the tracks of the previous run; and the final list is ordered so neighbouring tracks sound alike.
-> Without Plex moods everything falls back to upstream behaviour.
->
-> **Time of year** (`backend/seasons.py`): each generation, and each scheduled refresh on the day it runs,
-> tells the AI the date, the (meteorological) season and nearby occasions on the Dutch calendar
-> (Sinterklaas, Christmas, New Year's Eve, January, carnival, Easter, King's Day, ...). `seasonal`:
-> `off`, `subtle` (default; a few seasonal tracks at most) or `strong` (holiday tracks welcome); the
-> latter two also add library tracks named after the occasion to the candidate pool.
->
-> **Schedules** can be renamed (Plex + Roon file), have their prompt/filters/size/season changed
-> (`PATCH /api/schedules/{id}` with `playlist_title` / `request`), and be deleted together with the
-> playlist (`DELETE ...?delete_playlist=true`). `GET /api/seasons/now` shows what the date means today.
->
-> **Dayparts and weather** (`backend/dayparts.py`, `backend/weather.py`): a request can be *for* a moment
-> (`moment_weekday` + `moment_daypart` ochtend/middag/avond/nacht, or `moment_auto` for the coming daypart);
-> the AI hears what that moment is like (Friday evening: the weekend starts; Sunday afternoon: mellow...) and
-> the Open-Meteo forecast for it (no key; `WEATHER_LAT`/`WEATHER_LON`, default De Bilt; `WEATHER=off`).
-> `POST /api/dayparts/playlist` creates ONE playlist ("Dagdeelmix") with the schedule frequency `dayparts`:
-> it is refilled an hour before every daypart (05, 11, 17, 23 o'clock), so Roon shows a single playlist that
-> always fits the moment. `GET /api/dayparts` shows the current and coming daypart.
->
-> **Audio analysis** (`backend/audio.py`): `tools/export_analyzer_features.py` turns a RoonSage Analyzer
-> database into `data/analyzer-features.db` (`AUDIO_FEATURES_DB`), matched to the library by artist + title
-> after every sync. It adds tempo, Camelot key, energy, valence and a CLAP sound vector per track: candidates
-> are described to the AI ("118 bpm, high energy, bright"), tracks that *sound* like the mood matches join the
-> pool, the analyzer's descriptive tags (Dreamy, Driving...) join the mood vocabulary, and the final order
-> avoids tempo jumps and key clashes and follows an energy arc (`energy_arc`: auto = by daypart, build, peak,
-> high, steady, wind_down, none). `POST /api/audio/import` re-reads the file.
->
-> **Listening feedback** (`backend/listening.py`, `LISTENBRAINZ_USER`): listens scrobbled to ListenBrainz
-> show which tracks of a generated playlist were heard and which were skipped (passed over while it played in
-> order, or cut off before half way). Often skipped tracks stay out, played ones get a small bonus, tracks
-> played in the last 3 days wait, and the artists usually played at a weekday + daypart are a hint for that
-> moment. Refreshes also stay away from the last few runs (8 for a daypart mix). `GET /api/listening`.
->
-> **Insight and control**: each run is kept with its moment, cost, duration, the AI's reason per track and how
-> it was listened to (`GET /api/schedules/{id}/history`, `/tracks`); `POST /api/feedback` gives a thumbs up
-> (Plex rating 10) or down (never again in that playlist, removed now); `GET /api/listening/week` summarises the
-> week. Refreshed playlists get a cover from their own album art with the moment on it (`backend/covers.py`).
-> `genre_hint: true` on a generate request says the genres were guessed from the prompt. The AI then also names artists that
-> fit; their tracks always join the pool with a head start, and when fewer than 500 tracks carry the guessed genres every
-> track in those decades may take part (`backend/widen.py`). In a blind comparison (three to five requests, three rounds,
-> judged by a larger model) this scored 92 against 82 for the genre filter alone. One track per artist, up to three by an
-> artist the request names.
->
-> **No vocals:** "zonder zang", "instrumentaal" or "no vocals" in a request keeps only tracks that measure as instrumental
-> (0.55 or more; Paul Desmond scores 0.56-0.85, Nat King Cole and Queen stay below 0.5).
->
-> **No repeats:** a playlist does not get its own songs again for 14 days, a scheduled one not those of any other playlist
-> either (`variety.songs_to_skip`), nor anything you heard
-> in the last 14 days or any playlist had in the last 36 hours, as long as the pool can spare them. A smaller candidate list
-> (800 instead of 2000) was neither clearly faster nor more varied, so 2000 stays. Run-log lines with `"test": true` do not count.
->
-> Replacing a playlist keeps the tracks that are
-> in both versions, in the new order (they used to disappear).
->
-> To adjust a playlist, pass `keep_keys` (tracks that stay) and `leave_out_keys` (tracks that must not come back).
->
-> `PLAYLIST_LANGUAGE` (e.g. `Dutch`) fixes the language of titles, narratives and reasons. With Roon,
-> MediaSage registers as an extension (enable once in Roon: Settings -> Extensions; `ROON_CORE_HOST`,
-> `ROON_CORE_PORT`, `ROON_CONTROL=off`) and `POST /api/roon/play` starts a playlist on a zone.
->
-> **Accurate analysis** (measured on this library): the analyzer's "energy" was the RMS level (r = 0.98 with
-> loudness) and its keys often swapped major and minor. Now `tools/verify_analysis.py` measures every Plex track
-> again with Essentia (tempo + confidence, key + strength, loudness-independent energy cues; on the host, resumable,
-> folder by folder, nightly for new files via MacStatus), and `backend/audio.py` reconciles: a tempo counts when two
-> of analyzer/Essentia/Deezer agree or one is sure; a key only when Essentia is sure; energy is a model on the CLAP
-> vectors trained on Plex moods (cross-validated AUC 0.92), with Essentia cues or arousal for tracks without a
-> vector. Quality figures are in `/api/health` (`audio.quality`). Roon plays are watched live
-> (`backend/roon_plays.py`) for exact skips; ListenBrainz listens also match by MusicBrainz id, and an unmatched
-> listen in a gap makes a skip "uncertain" instead of counting it. `GET /api/insights` (and
-> `tools/analyse_runs.py`) report skip rates with their n and only differences that hold up (|z| >= 2).
->
-> **Run logs** (`backend/runlog.py`, in `data/logs/` or `LOG_DIR`): every generation writes one JSON line to
-> `runs.jsonl` with its request, moment, weather, energy arc, each stage with timings (pool and moods, listening
-> feedback, LLM tokens, matched and unmatched picks, transition quality) and the tracks with reason, tempo, key
-> and energy. `refreshes.jsonl` has one line per scheduled refresh, `feedback.jsonl` the listening report of the
-> run it replaces (same `run_id`), `votes.jsonl` and `roon.jsonl` the thumbs and plays; the ordinary log goes to
-> `mediasage.log`. `GET /api/logs/{kind}` reads them; `python3 tools/analyse_runs.py` sums them up (skip rate
-> by position, energy, tempo, arc and moment; slow stages; unmatched AI picks) to see what to tune next.
->
-> **Variety**: one version per song (the album original wins), tracks another playlist got in the last 36 hours
-> stay out, a daypart mix doesn't repeat its own tracks for a week, artists played in the last 4 days get a
-> penalty that fades, and scheduled mixes take at most one track per artist (a second only when the picks fall
-> short; `match.artist_repeats` in the run log). The habit hint for a weekday + daypart is a small bonus (0.4).
-> A library sync leaves out tracks Plex marked as deleted (file gone).
->
-> **Taste model** (`backend/taste.py`): learns which *sound* you choose from what you listen to. A logistic model on
-> the CLAP vectors, trained on the tracks you played in the last two years (ListenBrainz listens and Roon plays to
-> the end; skips count as "no") against the rest of the library, retrained as new listens come in. At every
-> training it first predicts your last 14 days from what came before (AUC, kept per day in `taste_history`, shown in
-> `/api/health` -> `taste`); a model per daypart joins only where it predicts better. The 5,000 tracks that sound
-> most like you get a bonus (up to 0.5). The whole ListenBrainz history is fetched once in the background
-> (`listening.backfill()`; the regular sync only reads new listens).
->
-> **ListenBrainz recommendations** (`backend/lb_recs.py`): once a day the 1000 collaborative-filtering
-> recommendations for `LISTENBRAINZ_USER` and the latest *Weekly Exploration* playlist are matched to the library.
-> A recommended track that already fits the request gets a bonus (up to 0.35, Weekly Exploration 0.5); it never
-> pulls in tracks that don't fit. Status in `/api/health` (`listening.recommendations`), hits in `pool.lb_recommended`.
->
-> **Energy line A/B test**: half of the scheduled mixes follow their energy arc with a zigzag of +/-0.12
-> (alternating energy, after [an album sequencing study](https://arxiv.org/abs/2408.04383)), the other half a smooth
-> line. The run log has `flow.shape` (`wave`/`smooth`); `GET /api/insights` compares the skip rates per shape and
-> for ListenBrainz-recommended tracks.
->
-> **Musical journey** (`backend/journey.py`, `POST /api/journey/stream` with `start_key`, `end_key`,
-> `track_count`): a playlist that walks from one track to another through the CLAP sound space. Each step aims
-> at the next point on the great circle between both tracks and stays close to the previous track; one track per
-> artist and per song. In the UI: the seed track step, "Or: a musical journey". Same SSE events as a generation.
->
-> **Weekly discovery mix** (`backend/discovery.py`): the library is grouped into 48 sound corners (k-means on
-> the CLAP vectors). Each week the mix picks a corner you visit rarely (5-50% of the plays its size suggests),
-> nearest to the sound of what you do play, that didn't overlap a corner of the last weeks; only tracks you
-> haven't played in a year count. `POST /api/discovery/playlist` creates the playlist "Ontdekkingsmix"
-> (`title`, `weekday` 0-6 = Mon-Sun, default Friday, `hour` 7, `track_count` 25) with a weekly schedule; the
-> chosen corner is in `pool.discovery_*` of the run log. `GET /api/discovery` shows whether it is being made.
-
-**AI-powered playlists and album recommendations for Plex and Jellyfin—using only music you actually own.**
+**AI-powered playlists and album recommendations, using only music you actually own. This fork also learns your taste from what you play, and puts the playlists in Roon.**
 
 MediaSage is a self-hosted web app that creates playlists and recommends albums by combining LLM intelligence with your Plex or Jellyfin music library. Every suggestion is guaranteed playable because it only considers music you have.
 
-*Sample Generated Playlist:*
-![MediaSage Screenshot](docs/images/screenshot-playlist.png)
+This is a fork of [ecwilsonaz/mediasage](https://github.com/ecwilsonaz/mediasage).
 
-*Sample Generated Album Recommendation:*
-![MediaSage Screenshot](docs/images/screenshot-album.png)
+![A generated playlist with tempo, key and energy per track, and an energy curve](docs/images/screenshot-playlist.png)
 
-*Home Screen:*
-![MediaSage Screenshot](docs/images/screenshot-home.png)
+## What this fork adds
 
-*Playlist Flow:*
-![MediaSage Screenshot](docs/images/screenshot-playlist-start.png)
+- **It learns your taste.** A model trained on your own ListenBrainz and Roon history weighs sound, artists, albums, genre, era and recency, retrains as you listen, and checks itself against what you really played
+- **Familiar and new in balance.** Scheduled mixes combine songs you know, new songs by artists you know, and new artists. The shares shift with what you sit through and what you skip
+- **Roon.** Every playlist also appears in Roon. See what is playing, control it, and start a playlist or album on any zone
+- **Mixes for the moment.** One playlist that refills itself for every part of the day, with the season and the weather in mind
+- **Discovery.** A weekly mix from a corner of your library you rarely visit, and a musical journey from one song to another
+- **Better flow.** Tempo, key and energy per track, an order without jarring jumps, and an energy curve
+- **Less repetition.** No song twice within two weeks, one version per song, one track per artist
+- **Mistral** as an AI provider, next to the ones upstream supports
 
-*Album Flow:*
-![MediaSage Screenshot](docs/images/screenshot-album-start.png)
+How each part works and what was measured: **[docs/fork.md](docs/fork.md)**.
+
+Taste, journeys and the discovery mix need extra data: a ListenBrainz account or Roon for your listening history, and sound vectors from the RoonSage Analyzer (see [Audio analysis](docs/fork.md#audio-analysis)). Everything else works without them. The additions are labelled in Dutch in the interface; the rest is English.
+
+## Screenshots
+
+*Home, with the Roon bar:*
+![Home screen with what is playing in Roon and recent playlists](docs/images/screenshot-home.png)
+
+*What the taste model knows about you (example data):*
+![Taste and insights window](docs/images/screenshot-insights.png)
+
+*Scheduled mixes:*
+![Scheduled playlists with their next refresh and cost](docs/images/screenshot-schedules.png)
+
+*Album recommendation:*
+![A recommended album with the story behind it](docs/images/screenshot-album.png)
+
+<details>
+<summary><strong>More: starting a playlist or an album</strong></summary>
+
+![First step of a playlist, with ideas from your listening history](docs/images/screenshot-playlist-start.png)
+
+![First step of an album recommendation](docs/images/screenshot-album-start.png)
+
+</details>
 
 ---
 
 ## Quick Start
 
 ```bash
-docker run -d \
-  --name mediasage \
-  -p 5765:5765 \
-  -v mediasage-data:/app/data \
-  --restart unless-stopped \
-  ghcr.io/ecwilsonaz/mediasage:latest
+git clone https://github.com/Georgemvp/mediasage-roon.git
+cd mediasage-roon
+mkdir -p data && chmod 777 data
+docker compose up -d --build
 ```
 
-Open **http://localhost:5765** — a setup wizard walks you through connecting Plex or Jellyfin, choosing an AI provider, and syncing your library.
+Open **http://localhost:5765**. A setup wizard walks you through connecting Plex or Jellyfin, choosing an AI provider, and syncing your library.
+
+There is no prebuilt image of this fork. `ghcr.io/ecwilsonaz/mediasage` is the original, without the additions above.
 
 You can also pass credentials as environment variables to skip the wizard. See [Configuration](#configuration) for details.
 
-**Requirements:** Docker, a Plex server with music and a [Plex token](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/) (or a Jellyfin server with music and a Jellyfin API key), and an API key from Google, Anthropic, or OpenAI (or a local model via Ollama).
+**Requirements:** Docker, a Plex server with music and a [Plex token](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/) (or a Jellyfin server with music and a Jellyfin API key), and an API key from Google, Anthropic, OpenAI or Mistral (or a local model via Ollama).
 
 ---
 
 ## Contents
 
+- [What this fork adds](#what-this-fork-adds)
+- [Screenshots](#screenshots)
 - [Why MediaSage?](#why-mediasage)
 - [Features](#features)
 - [Installation](#installation)
@@ -277,6 +174,7 @@ Bring your own API key—or run locally:
 | **Google Gemini** | ~22,000 | $0.03 – $0.25 | Large libraries, lowest cost |
 | **Anthropic Claude** | ~22,000 | $0.01 – $0.40 | Nuanced recommendations |
 | **OpenAI GPT** | ~23,000 | $0.01 – $0.20 | Solid all-around |
+| **Mistral** | ~22,000 | $0.02 – $0.03 at the default 2,000 tracks | European provider, low cost |
 | **Ollama** ⚗️ | Varies | Free | Privacy, local inference |
 | **Custom** ⚗️ | Configurable | Free | Self-hosted, OpenAI-compatible APIs |
 
@@ -306,8 +204,9 @@ Estimated cost displays before you generate. MediaSage auto-detects your provide
 - Runs missed while MediaSage was stopped happen once when it starts again
 - Refreshes don't appear in the history; on Plex the playlist's description is updated with the new curator note (Jellyfin playlists have no description)
 - Playlists made from a seed track can't be scheduled yet
+- Each schedule also shows its past runs, the tracks with the AI's reason, and a button to play it on Roon
 
-MediaSage has no login, so anyone who can reach it can create a schedule that spends your AI credit. Keep it on a trusted network.
+MediaSage has no login, so anyone who can reach it can create a schedule that spends your AI credit or start music on your Roon zones. Keep it on a trusted network.
 
 ---
 
@@ -316,17 +215,18 @@ MediaSage has no login, so anyone who can reach it can create a schedule that sp
 ### Docker Compose (Recommended)
 
 ```bash
-mkdir mediasage && cd mediasage
-curl -O https://raw.githubusercontent.com/ecwilsonaz/mediasage/main/docker-compose.yml
-curl -O https://raw.githubusercontent.com/ecwilsonaz/mediasage/main/.env.example
-mv .env.example .env
+git clone https://github.com/Georgemvp/mediasage-roon.git && cd mediasage-roon
+cp .env.example .env
+mkdir -p data && chmod 777 data   # settings and the library cache live here
 ```
 
 Start it and open **http://localhost:5765** to run the setup wizard:
 
 ```bash
-docker compose up -d
+docker compose up -d --build
 ```
+
+To update later: `git pull && docker compose up -d --build`.
 
 `.env` is optional. To manage some settings there instead of in the UI, uncomment them in `.env`, for example:
 
@@ -338,6 +238,8 @@ GEMINI_API_KEY=your-gemini-key
 ```
 
 ### NAS Platforms
+
+> These guides use the prebuilt image of the original project, so **without** the additions of this fork. For the fork, build the image as described above.
 
 <details>
 <summary><strong>Synology (Container Manager)</strong></summary>
@@ -418,8 +320,8 @@ services:
 Docker isn't required. MediaSage is Python + FastAPI with no native dependencies, so it runs on any machine with Python 3.11+ — including ARM-based Synology NAS models, Raspberry Pis, or any Linux/macOS/Windows box.
 
 ```bash
-git clone https://github.com/ecwilsonaz/mediasage.git
-cd mediasage
+git clone https://github.com/Georgemvp/mediasage-roon.git
+cd mediasage-roon
 python -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
@@ -489,7 +391,7 @@ Environment variables are optional, for scripted or automated installs. A variab
 | `MISTRAL_API_KEY` | Mistral API key |
 | `ANTHROPIC_API_KEY` | Anthropic API key |
 | `OPENAI_API_KEY` | OpenAI API key |
-| `LLM_PROVIDER` | Force provider: `gemini`, `anthropic`, `openai`, `ollama`, `custom` |
+| `LLM_PROVIDER` | Force provider: `gemini`, `anthropic`, `openai`, `mistral`, `ollama`, `custom` |
 | `LLM_MODEL_ANALYSIS` / `LLM_MODEL_GENERATION` | Force the analysis or generation model |
 | `LLM_TIMEOUT` | Seconds to wait for an AI response (default: 600). Also in Settings as Request Timeout |
 | `LIBRARY_SYNC_HOURS` | Re-sync the library cache once it's this many hours old (default: 24; `0` turns automatic re-syncs off). Also in Settings as Auto-Refresh Library |
@@ -507,6 +409,16 @@ Environment variables are optional, for scripted or automated installs. A variab
 | `CUSTOM_LLM_API_KEY` | API key for custom provider (if required) |
 | `CUSTOM_LLM_MODEL` | Model name for the custom provider, used for analysis and generation |
 | `CUSTOM_CONTEXT_WINDOW` | Context window size for custom provider (default: 32768) |
+| `ROON_CORE_HOST` / `ROON_CORE_PORT` | Address of the Roon Core for playback and what is playing (default: looked up on the network, then the Docker host; port 9330). Enable the extension once in Roon: Settings → Extensions |
+| `ROON_CONTROL` | `off` turns the Roon extension off (default: on) |
+| `LISTENBRAINZ_USER` | ListenBrainz user name whose public listens teach MediaSage your taste |
+| `PLAYLIST_LANGUAGE` | Language of titles, narratives and reasons, e.g. `Dutch` (default: the AI follows the request) |
+| `WEATHER_LAT` / `WEATHER_LON` | Location for the weather in moment mixes (default: De Bilt, the Netherlands) |
+| `WEATHER` | `off` leaves the weather out (default: on) |
+| `TZ` | Time zone for parts of the day and seasons (default: `Europe/Amsterdam`) |
+| `AUDIO_FEATURES_DB` | Path of the audio analysis file inside the container (default: `analyzer-features.db` in the data directory) |
+| `LOG_DIR` | Folder for the run logs (default: `logs` in the data directory) |
+| `MEDIASAGE_API_TOKEN` | Require this token on `/api/*`, as `X-API-Token` or `Authorization: Bearer`. The web interface doesn't send it, so only set it behind a proxy that adds the header, or when you use just the API |
 
 ### Jellyfin
 
@@ -549,8 +461,8 @@ MediaSage uses a two-model strategy by default:
 
 | Role | Purpose | Models Used |
 |------|---------|-------------|
-| **Analysis** | Interpret prompts, suggest filters, analyze seed tracks | claude-sonnet-5-5 / gpt-6.1-sol / gemini-3.5-flash-lite |
-| **Generation** | Select tracks from filtered list | claude-haiku-5-5 / gpt-6-luna / gemini-3.5-flash-lite |
+| **Analysis** | Interpret prompts, suggest filters, analyze seed tracks | claude-sonnet-5-5 / gpt-6.1-sol / gemini-3.5-flash-lite / mistral-5-flash |
+| **Generation** | Select tracks from filtered list | claude-haiku-5-5 / gpt-6-luna / gemini-3.5-flash-lite / mistral-5-flash |
 
 This balances quality with cost. Choose other models in Settings, or with `LLM_MODEL_ANALYSIS` / `LLM_MODEL_GENERATION` (which override Settings). For Claude, Haiku 5.5 bills a request at five times its base rate once the prompt passes 100,000 tokens (about 3,000 tracks), so sending more tracks than that costs noticeably more. Enable `smart_generation: true` to use the analysis model for everything.
 
@@ -610,9 +522,9 @@ MediaSage uses a **filter-first architecture** designed for large libraries (50,
 │     Library narrowed to matching tracks                          │
 │     "90s Alternative" → 2,000 tracks                             │
 ├─────────────────────────────────────────────────────────────────┤
-│  3. SAMPLE                                                       │
-│     If too large for context, randomly sample                    │
-│     Fits within model's token limits                             │
+│  3. RANK                                                         │
+│     Best fit to the mood and to your taste first, up to 2,000    │
+│     A quarter stays random, to leave room for surprises          │
 ├─────────────────────────────────────────────────────────────────┤
 │  4. GENERATE                                                     │
 │     Filtered track list + prompt sent to LLM                     │
@@ -622,9 +534,15 @@ MediaSage uses a **filter-first architecture** designed for large libraries (50,
 │     Fuzzy matching links LLM selections to library               │
 │     Handles minor spelling/formatting differences                │
 ├─────────────────────────────────────────────────────────────────┤
-│  6. SAVE                                                         │
-│     Playlist created in Plex or Jellyfin                         │
+│  6. ORDER                                                        │
+│     Tempo, key and energy flow from track to track               │
+├─────────────────────────────────────────────────────────────────┤
+│  7. SAVE                                                         │
+│     Playlist created in Plex or Jellyfin, and in Roon            │
 │     Ready in Plexamp, Jellyfin, or any client                    │
+├─────────────────────────────────────────────────────────────────┤
+│  8. LEARN                                                        │
+│     What you play and skip shapes the next playlist              │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -637,8 +555,8 @@ This ensures every track exists in your library while keeping API costs manageab
 ### Local Setup
 
 ```bash
-git clone https://github.com/ecwilsonaz/mediasage.git
-cd mediasage
+git clone https://github.com/Georgemvp/mediasage-roon.git
+cd mediasage-roon
 python -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
@@ -740,10 +658,17 @@ Fork additions:
 | `/api/roon` | GET | Roon export folder, extension connection and zones |
 | `/api/roon/play` | POST | Start a playlist on a Roon zone |
 | `/api/roon/now` | GET | What the zones are playing, matched to the library |
+| `/api/roon/play-album` | POST | Play an album, or one track of it, on a Roon zone |
+| `/api/roon/control` | POST | Play, pause, next, previous or stop on a zone |
+| `/api/roon/volume` | POST | Change the volume of a zone, or mute it |
+| `/api/taste/profile` | GET | What the taste model knows about you, and the share of familiar and new songs in your mixes |
 | `/api/listening/ideas` | GET | Artists to suggest: usual at this moment, lately on repeat, long not heard |
 | `/api/listening/recent` | GET | Last heard tracks and artists of the month (ListenBrainz + Roon, never Plex plays) |
 | `/api/tracks/sound?keys=` | GET | Tempo, key and energy per track |
 | `/api/roon/playlist?title=` | GET | The track titles Roon has for a playlist right now (read-only, no zone involved) |
+| `/api/presets` | GET/POST | Saved prompts with their filters |
+| `/api/presets/{id}` | DELETE | Delete a saved prompt |
+| `/api/livez` | GET | Fast liveness probe for Docker, always without a token |
 | `/api/library/stats/cached` | GET | Genre/decade statistics from the local cache (no Plex round-trip) |
 | `/api/external-art` | GET | Proxy external album art (Cover Art Archive) |
 

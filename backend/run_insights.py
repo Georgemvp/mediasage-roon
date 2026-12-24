@@ -88,9 +88,13 @@ def finding_text(f: dict) -> str:
     """Dutch one-liner for the weekly push."""
     dims = {"position": "op deze plek in de lijst", "energy": "met deze energie", "tempo": "met dit tempo",
             "arc": "met deze energieboog", "moment": "in dit dagdeel", "shape": "met deze energielijn",
-            "listenbrainz": "ListenBrainz-aanbeveling of niet"}
+            "listenbrainz": "ListenBrainz-aanbeveling of niet", "taste": "volgens het smaakmodel",
+            "familiar": "bekend of nieuw"}
     groups = {"wave": "golvende energie", "smooth": "vloeiende energie", "recommended": "aanbevolen nummers",
-              "other": "niet-aanbevolen nummers"}
+              "other": "niet-aanbevolen nummers", "far": "nummers verder van je smaak",
+              "near": "nummers dicht bij je smaak", "closest": "nummers die het best bij je smaak passen",
+              "heard": "nummers die je al kende", "artist": "nieuwe nummers van bekende artiesten",
+              "new": "nummers van nieuwe artiesten"}
     more = f["skip_rate"] > f["others"]
     return (f"{groups.get(f['group'], f['group'])} ({dims.get(f['dimension'], f['dimension'])}) sla je {'vaker' if more else 'minder vaak'} "
             f"over: {round(100 * f['skip_rate'])}% tegen {round(100 * f['others'])}% (n={f['n']}).")
@@ -153,6 +157,11 @@ def analyse(d: Path, days: int) -> dict:
             if flow.get("shape"):
                 dims["shape"][flow["shape"]][what] += 1
             dims["listenbrainz"]["recommended" if t.get("lb") else "other"][what] += 1
+            # Does the taste model hold up? A track it rates high should be skipped less (backend/taste.py, balance.py)
+            if t.get("taste") is not None:
+                dims["taste"][_bucket(t["taste"], (0.7, 0.9, 2), ("far", "near", "closest"))][what] += 1
+            if t.get("group"):
+                dims["familiar"][t["group"]][what] += 1
 
     return {
         "days": days, "runs": len(runs), "refreshes": len(refreshes), "feedback": len(feedback),

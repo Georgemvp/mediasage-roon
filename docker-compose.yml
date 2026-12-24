@@ -1,8 +1,8 @@
 services:
   mediasage:
-    image: ghcr.io/ecwilsonaz/mediasage:latest
-    # To build locally instead, comment out 'image' and uncomment 'build':
-    # build: .
+    # This fork has no prebuilt image: `docker compose up -d --build` builds it from this folder.
+    # (ghcr.io/ecwilsonaz/mediasage:latest is the original project, without the fork's additions.)
+    build: .
     container_name: mediasage
     # Optional: Run as specific user for NAS/Synology (use your PUID:PGID)
     # user: "1000:1000"
@@ -51,6 +51,21 @@ services:
       - ROON_PLAYLIST_DIR=${ROON_PLAYLIST_DIR:-}
       - ROON_PATH_FROM=${ROON_PATH_FROM:-}
       - ROON_PATH_TO=${ROON_PATH_TO:-}
+      # Roon: playback and what is playing (enable the extension once in Roon: Settings > Extensions)
+      - ROON_CORE_HOST=${ROON_CORE_HOST:-}
+      - ROON_CORE_PORT=${ROON_CORE_PORT:-}
+      - ROON_CONTROL=${ROON_CONTROL:-}
+
+      # Taste, language and the moment (fork additions, see docs/fork.md)
+      - LISTENBRAINZ_USER=${LISTENBRAINZ_USER:-}
+      - PLAYLIST_LANGUAGE=${PLAYLIST_LANGUAGE:-}
+      - WEATHER=${WEATHER:-}
+      - WEATHER_LAT=${WEATHER_LAT:-}
+      - WEATHER_LON=${WEATHER_LON:-}
+      - TZ=${TZ:-}
+      - AUDIO_FEATURES_DB=${AUDIO_FEATURES_DB:-}
+      - LOG_DIR=${LOG_DIR:-}
+      - MEDIASAGE_API_TOKEN=${MEDIASAGE_API_TOKEN:-}
 
       # Library sync
       - LIBRARY_SYNC_HOURS=${LIBRARY_SYNC_HOURS:-}

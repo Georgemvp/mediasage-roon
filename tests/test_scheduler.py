@@ -409,6 +409,14 @@ class TestScheduleApi:
         unsaved = client.get(f"/api/results/{self.save_result(request=None)}").json()
         assert unsaved["schedulable"] is False and unsaved["request"] is None
 
+    def test_result_can_be_deleted(self, client, server):
+        """The history's delete button relies on it; the endpoint once got lost."""
+        result_id = self.save_result()
+        assert client.delete(f"/api/results/{result_id}").status_code == 204
+        assert client.get(f"/api/results/{result_id}").status_code == 404
+        assert client.delete(f"/api/results/{result_id}").status_code == 404
+        assert client.delete("/api/results/not-an-id").status_code == 400
+
 
 def test_generator_accepts_every_request_field():
     """Scheduled runs replay GenerateRequest.model_dump() into generate_playlist_stream."""

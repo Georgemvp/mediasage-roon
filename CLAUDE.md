@@ -79,7 +79,7 @@ docker-compose up -d
 ```bash
 PLEX_URL=http://your-plex-server:32400
 PLEX_TOKEN=your-plex-token
-LLM_PROVIDER=anthropic  # anthropic, openai, gemini, ollama, or custom
+LLM_PROVIDER=anthropic  # anthropic, openai, gemini, mistral, ollama, or custom
 ANTHROPIC_API_KEY=sk-ant-...
 OPENAI_API_KEY=sk-...
 GEMINI_API_KEY=...
@@ -92,8 +92,8 @@ CUSTOM_CONTEXT_WINDOW=4096
 ## Key Design Decisions
 
 - **Filter-first**: Apply genre/decade filters before sending to LLM (handles 50k+ track libraries)
-- **No database**: Library data fetched from Plex on demand; config in YAML
-- **No auth**: Rely on network security (home LAN, VPN, reverse proxy)
+- **SQLite, no database server**: library cache, history, schedules and the taste model in `data/library_cache.db`; config in YAML
+- **No login**: Rely on network security (home LAN, VPN, reverse proxy); `MEDIASAGE_API_TOKEN` can guard `/api/*`, but the web UI doesn't send it
 - **Album art proxy**: Backend proxies art to avoid exposing Plex token to browser
 - **Two-model strategy**: Smart model for analysis, cheap model for generation
 - **Fuzzy track matching**: Use rapidfuzz (threshold ~60) to match LLM responses to library
@@ -127,6 +127,30 @@ Option: `smart_generation: true` uses analysis model for both (higher quality, ~
 - Zero cost (local inference)
 
 <!-- MANUAL ADDITIONS START -->
+## This fork (Roon, taste, moments)
+
+How everything works and what was measured: `docs/fork.md`. Where it lives:
+
+```text
+backend/
+├── routers/             # roon, presets, insights (the rest of the routes is still in main.py)
+├── sonic.py, widen.py   # ranking the candidates: moods, sound, fitting artists
+├── taste.py, affinity.py, balance.py   # taste model, learned weights, familiar vs new
+├── listening.py, lb_recs.py, roon_plays.py   # listens, recommendations, exact plays and skips
+├── variety.py           # no repeats
+├── audio.py             # tempo, key, energy, sound vectors, order of the list
+├── dayparts.py, seasons.py, weather.py   # the moment
+├── journey.py, discovery.py              # playlists through the sound space
+├── roon_control.py, roon_export.py       # playback, M3U8
+└── runlog.py, run_insights.py            # one JSON line per run, and what it says
+frontend/js/             # ES modules: api, sse, roon, schedules, insights, presets (app.js has the rest)
+```
+
+- **Measure before changing the selection.** Check a change on past listening, and look at repetition, number of artists and mood match too: a better prediction alone narrows the mixes
+- **Keep the 2,000 candidates.** Fewer was neither faster nor more varied
+- **Every variable in the README table** must also be in `docker-compose.yml` and `.env.example` (`tests/test_compose_env.py`)
+- **`MODEL_VERSION` in `taste.py`** goes up when the taste model works differently, or the stored one stays in use
+- **Screenshots** in `docs/images/` hold no personal data: example rooms and an example listening profile
 <!-- MANUAL ADDITIONS END -->
 
 ## Recent Changes
