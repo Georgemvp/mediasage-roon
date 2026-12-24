@@ -954,8 +954,20 @@ class RecommendationPipeline:
 
     # ── Discovery mode helpers ──────────────────────────────────────────
 
+    def _normalized_album_key(self, artist: str, album: str) -> str:
+        """Normalize album edition suffixes so owning '(Remastered)' blocks recommending the base album."""
+        import re
+
+        cleaned = re.sub(
+            r"\s*[\(\[][^\)\]]*(?:remaster|deluxe|expanded|special|anniversary|collector|edition|bonus|mono|stereo)[^\)\]]*[\)\]]",
+            "",
+            album or "",
+            flags=re.IGNORECASE,
+        ).strip()
+        return album_key(artist, cleaned or album)
+
     def build_taste_profile(self, album_candidates: list[AlbumCandidate]) -> TasteProfile:
-        """Aggregate full album list into a taste profile for discovery mode."""
+        """Aggregate full album list + real listening history (ListenBrainz/Roon) into a taste profile."""
         genre_dist: dict[str, int] = {}
         decade_dist: dict[str, int] = {}
         artist_counts: dict[str, int] = {}
@@ -969,7 +981,24 @@ class RecommendationPipeline:
             artist_counts[album.album_artist] = artist_counts.get(album.album_artist, 0) + 1
             owned.append({"artist": album.album_artist, "album": album.album})
 
+        # Prefer actually-played artists from ListenBrainz/Roon when available (not just owned counts)
         top_artists = sorted(artist_counts, key=artist_counts.get, reverse=True)[:20]
+        try:
+            from collections import Counter
+
+            from backend import listening
+
+            if listening.enabled():
+                played_artists: Counter = Counter()
+                for _, _, _, artist, _ in listening._listens(int(time.time()) - 730 * 86400):
+                    if artist:
+                        played_artists[artist] += 1
+                if played_artists:
+                    top_played = [a for a, _ in played_artists.most_common(15)]
+                    merged = list(dict.fromkeys([*top_played, *top_artists]))[:20]
+                    top_artists = merged
+        except Exception:
+            pass
 
         return TasteProfile(
             genre_distribution=genre_dist,
@@ -1005,10 +1034,13 @@ class RecommendationPipeline:
             f"Library size: {taste_profile.total_albums} albums"
         )
 
-        # Build exclusion list — send owned albums so the LLM avoids them.
-        # Capped at max_exclusion_albums to stay within context windows.
-        # Post-filtering via owned_set catches any the LLM misses.
-        exclusion_albums = taste_profile.owned_albums[:max_exclusion_albums]
+        # Prioritize owned albums by prompt-relevant artists first so cap captures the most likely collisions
+        prompt_low = (prompt or "").lower()
+        prioritized = sorted(
+            taste_profile.owned_albums,
+            key=lambda a: 0 if (a["artist"].lower() in prompt_low or a["artist"] in taste_profile.top_artists) else 1,
+        )
+        exclusion_albums = prioritized[:max_exclusion_albums]
         exclusion_text = "\n".join(
             f"- {a['artist']} — {a['album']}" for a in exclusion_albums
         )
@@ -1022,7 +1054,7 @@ class RecommendationPipeline:
             "The first pick is the PRIMARY recommendation (best match), the others are SECONDARY.\n\n"
             "IMPORTANT: Do NOT recommend any album from the exclusion list below. "
             "Recommend real, existing albums with correct artist names and years.\n\n"
-            "Return a JSON array of 5 objects, each with: artist (string), album (string), "
+            "Return a JSON array of 7 objects, each with: artist (string), album (string), "
             "year (integer), rank (\"primary\" for first, \"secondary\" for others).\n"
             "No explanation, just the JSON array."
         )
@@ -1051,20 +1083,24 @@ class RecommendationPipeline:
         self._log_cost("discovery_selection", response, session_id)
 
         raw = self.llm_client.parse_json_response(response)
+        if not isinstance(raw, list):
+            logger.warning("select_discovery_albums: unexpected response type %s", type(raw).__name__)
+            return []
         recommendations = []
 
-        # Build a set of owned albums for post-filtering (catches what the
-        # prompt-level sample of 200 misses in large libraries)
+        # Build a normalized set of owned albums (strips "(Remastered)", "(Deluxe)", etc.)
         owned_set = {
-            album_key(a["artist"], a["album"])
+            self._normalized_album_key(a["artist"], a["album"])
             for a in taste_profile.owned_albums
         }
 
         for item in raw[:7]:
+            if not isinstance(item, dict):
+                continue
             if len(recommendations) >= 3:
                 break
             # Skip albums the user already owns
-            rec_key = album_key(item.get("artist", ""), item.get("album", ""))
+            rec_key = self._normalized_album_key(item.get("artist", ""), item.get("album", ""))
             if rec_key in owned_set:
                 logger.info(
                     "Discovery post-filter: skipping owned album %s — %s",

@@ -23,17 +23,18 @@ from pathlib import Path
 def load(d: Path, kind: str, since: datetime) -> list[dict]:
     out = []
     for path in sorted(d.glob(f"{kind}*.jsonl")):
-        for line in path.open(encoding="utf-8"):
-            try:
-                rec = json.loads(line)
-            except ValueError:
-                continue
-            try:
-                if datetime.fromisoformat(rec.get("at", "")) < since:
+        with path.open(encoding="utf-8") as f:
+            for line in f:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
                     continue
-            except ValueError:
-                pass
-            out.append(rec)
+                try:
+                    if datetime.fromisoformat(rec.get("at", "")) < since:
+                        continue
+                except ValueError:
+                    pass
+                out.append(rec)
     return out
 
 

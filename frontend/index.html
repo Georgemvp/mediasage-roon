@@ -30,6 +30,7 @@
                     </div>
                 </div>
                 <button class="nav-btn" data-nav="recommend-album" aria-current="false">Recommend Album</button>
+                <button class="nav-btn" id="nav-insights-btn" type="button">Inzichten</button>
                 <button class="nav-btn nav-btn--icon" data-nav="settings" aria-current="false" aria-label="Settings"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg></button>
             </nav>
         </header>
@@ -306,8 +307,13 @@
                         <div class="example-prompts">
                             <div class="example-prompts-header">
                                 <p class="example-prompts-label">Or try one of these</p>
-                                <button id="playlist-prompt-shuffle" class="prompt-shuffle" aria-label="Show different suggestions" title="Show different suggestions">&#x21bb;</button>
+                                <div class="prompt-header-actions">
+                                    <button id="save-preset-btn" type="button" class="btn btn-secondary btn-sm">Bewaar preset</button>
+                                    <button id="playlist-prompt-shuffle" class="prompt-shuffle" aria-label="Show different suggestions" title="Show different suggestions">&#x21bb;</button>
+                                </div>
                             </div>
+                            <div id="presets-bar" class="presets-bar"></div>
+                            <div id="listening-ideas-bar" class="prompt-pills listening-ideas-bar"></div>
                             <div id="playlist-prompt-pills" class="prompt-pills"></div>
                         </div>
                         <button id="analyze-prompt-btn" class="btn btn-primary">
@@ -377,6 +383,21 @@
                             </div>
                             <div id="journey-results" class="search-results" role="listbox" aria-label="Destination tracks"></div>
                             <div id="journey-end" class="selected-track" hidden></div>
+                            <div class="journey-options">
+                                <label for="journey-track-count">Aantal tracks
+                                    <select id="journey-track-count" class="filter-select">
+                                        <option value="12">12</option>
+                                        <option value="20">20</option>
+                                        <option value="25" selected>25</option>
+                                        <option value="35">35</option>
+                                        <option value="50">50</option>
+                                    </select>
+                                </label>
+                                <label class="checkbox-label">
+                                    <input type="checkbox" id="journey-exclude-live" checked>
+                                    <span>Exclude live versions</span>
+                                </label>
+                            </div>
                             <button id="journey-btn" class="btn btn-primary" hidden>Make the journey</button>
                         </div>
                         <p id="llm-required-hint-dimensions" class="llm-required-hint" hidden>
@@ -479,6 +500,29 @@
                             </select>
                         </div>
 
+                        <div class="filter-section">
+                            <h3>Energieboog &amp; Context</h3>
+                            <select id="energy-arc-select" class="filter-select" aria-label="Energy arc">
+                                <option value="auto" selected>Automatisch (past bij dagdeel)</option>
+                                <option value="build">Opbouwend</option>
+                                <option value="peak">Piek in het midden/eind</option>
+                                <option value="steady">Gelijkmatig</option>
+                                <option value="wind_down">Afbouwend</option>
+                                <option value="high">Hoog en energiek</option>
+                                <option value="none">Uit</option>
+                            </select>
+                            <div class="context-checkboxes">
+                                <label class="checkbox-label">
+                                    <input type="checkbox" id="use-weather-checkbox" checked>
+                                    <span>Weer meenemen</span>
+                                </label>
+                                <label class="checkbox-label">
+                                    <input type="checkbox" id="moment-auto-checkbox" checked>
+                                    <span>Dagdeel / moment meenemen</span>
+                                </label>
+                            </div>
+                        </div>
+
                         <div id="filter-preview" class="filter-preview">
                             <span id="preview-tracks" class="preview-stat">-- matching tracks</span>
                             <span id="preview-cost" class="preview-stat">Est. cost: --</span>
@@ -520,7 +564,9 @@
                                 </details>
                                 <div class="results-header-meta">
                                     <span id="results-track-count" class="meta-pill"></span>
+                                    <button id="regen-pinned-btn" type="button" class="btn btn-secondary btn-sm hidden">Ververs onvastgezette nummers</button>
                                 </div>
+                                <div id="results-energy-chart" class="energy-chart hidden" aria-label="Playlist energy curve"></div>
                             </div>
                             <div class="results-sidebar">
                                 <div class="results-header-actions">
@@ -546,6 +592,9 @@
                                     <button id="play-now-btn" class="btn btn-secondary btn-play-now">
                                         &#9654; Play Now
                                     </button>
+                                    <button id="play-roon-btn" type="button" class="btn btn-secondary hidden">
+                                        &#9835; Play on Roon
+                                    </button>
                                     <button id="playlist-start-over" class="rec-action-link rec-action-link--subtle">Start over</button>
                                 </div>
                                 <aside id="track-reason-panel" class="track-reason-panel">
@@ -558,7 +607,7 @@
                                     </div>
                                 </aside>
                             </div>
-                            <div id="playlist-tracks" class="playlist-tracks" role="listbox" aria-label="Generated playlist"></div>
+                            <div id="playlist-tracks" class="playlist-tracks" role="list" aria-label="Generated playlist"></div>
                         </div>
 
                     </div>
@@ -583,6 +632,7 @@
                         <div class="success-modal-actions">
                             <a id="open-in-plex-btn" class="btn btn-plex" href="#" target="_blank" rel="noopener">Open in Plex <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h6"/><path d="m21 3-9 9"/><path d="M15 3h6v6"/></svg></a>
                             <button id="new-playlist-btn" class="btn btn-primary">Start New Playlist</button>
+                            <button id="roon-after-save-btn" type="button" class="btn btn-secondary hidden">&#9835; Play on Roon</button>
                             <button id="schedule-after-save-btn" class="btn btn-secondary hidden">Schedule automatic refreshes</button>
                             <button class="btn btn-secondary" onclick="dismissSuccessModal()">Back to Playlist</button>
                         </div>
@@ -947,6 +997,7 @@
         <div id="step-loading-overlay" class="step-loading-overlay hidden" role="status" aria-live="polite" aria-busy="true">
             <div class="step-loading-content">
                 <div id="step-progress-list" class="step-progress-list"></div>
+                <button id="step-loading-cancel-btn" type="button" class="btn btn-secondary btn-sm step-loading-cancel">Annuleer</button>
             </div>
         </div>
 
@@ -1116,6 +1167,6 @@
         </footer>
     </div>
 
-    <script src="/static/app.js"></script>
+    <script type="module" src="/static/app.js"></script>
 </body>
 </html>

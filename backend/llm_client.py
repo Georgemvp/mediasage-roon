@@ -2,7 +2,9 @@
 
 import json
 import logging
+import random
 import re
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -23,8 +25,9 @@ logger = logging.getLogger(__name__)
 _TIMEOUT_ERRORS = (httpx.TimeoutException, anthropic.APITimeoutError, openai.APITimeoutError)
 
 
-# Tokens per track (based on real-world testing, Feb 2026)
+# Tokens per track (based on real-world testing; sonic mood+audio brackets average ~65)
 TOKENS_PER_TRACK = 40
+TOKENS_PER_TRACK_SONIC = 65
 
 # Tokens per album for recommendation flow (artist, album, year, genres)
 TOKENS_PER_ALBUM = 25
@@ -72,20 +75,31 @@ def estimate_cost_for_model(
     return input_cost + output_cost
 
 
+def _is_transient_llm_error(exc: Exception) -> bool:
+    """True for rate limits, 5xx gateway errors, and transient network drops."""
+    if isinstance(exc, (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError)):
+        return True
+    status = getattr(exc, "status_code", None)
+    if status in (429, 500, 502, 503, 504):
+        return True
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("rate limit", "overloaded", "503", "502", "504", "429", "temporarily unavailable"))
+
+
 def _text_content(content: Any) -> str:
     """Answer text from a chat message. Reasoning models (Mistral 5) return a list of parts:
     {"type": "thinking", ...} and {"type": "text", "text": ...}; only the text parts are the answer."""
     if content is None:
         return ""
     if isinstance(content, str):
-        return content
+        return re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
     parts = []
     for part in content:
         kind = part.get("type") if isinstance(part, dict) else getattr(part, "type", None)
         text = part.get("text") if isinstance(part, dict) else getattr(part, "text", None)
         if kind == "text" and isinstance(text, str):
             parts.append(text)
-    return "".join(parts)
+    return re.sub(r"<think>.*?</think>", "", "".join(parts), flags=re.DOTALL).strip()
 
 
 class LLMClient:
@@ -124,7 +138,7 @@ class LLMClient:
         # Note: Ollama uses httpx directly, no persistent client needed
 
     def _complete_anthropic(
-        self, prompt: str, system: str, model: str, effort: str | None = None
+        self, prompt: str, system: str, model: str, effort: str | None = None, json_mode: bool = False
     ) -> LLMResponse:
         """Make a completion request to Anthropic."""
         logger.info("Calling Anthropic API with %d char prompt", len(prompt))
@@ -143,6 +157,9 @@ class LLMClient:
 
         if response.stop_reason == "refusal":
             raise RuntimeError(f"{model} declined this request; try rephrasing or another model")
+        if response.stop_reason == "max_tokens":
+            logger.warning("Anthropic response truncated (max_tokens) for %s", model)
+            raise RuntimeError(f"{model} response was truncated (hit max_tokens); try fewer tracks")
 
         # Skip thinking blocks
         content = "".join(block.text for block in response.content if block.type == "text")
@@ -154,7 +171,7 @@ class LLMClient:
         )
 
     def _complete_openai(
-        self, prompt: str, system: str, model: str, effort: str | None = None
+        self, prompt: str, system: str, model: str, effort: str | None = None, json_mode: bool = False
     ) -> LLMResponse:
         """Make a completion request to OpenAI or custom OpenAI-compatible endpoint."""
         logger.info("Calling OpenAI-compatible API with %d char prompt", len(prompt))
@@ -165,13 +182,20 @@ class LLMClient:
             entry = CATALOG_BY_ID.get(model)
             if entry and entry.effort:
                 kwargs["reasoning_effort"] = effort or entry.effort
+            if json_mode:
+                kwargs["response_format"] = {"type": "json_object"}
         else:
             kwargs["max_tokens"] = 8192
-            # Fork addition: Mistral reasoning models (Mistral 5) take reasoning_effort low/high/max
+            # Fork addition: Mistral reasoning models (Mistral 5) take reasoning_effort low/medium/high/max
             entry = CATALOG_BY_ID.get(model)
-            if self.provider == "mistral" and entry and entry.effort:
-                kwargs["reasoning_effort"] = effort if effort in ("low", "high", "max") else entry.effort
-                kwargs["max_tokens"] = 16000  # thinking counts towards the limit
+            if self.provider == "mistral":
+                if entry and entry.effort:
+                    kwargs["reasoning_effort"] = (
+                        effort if effort in ("low", "medium", "high", "max") else entry.effort
+                    )
+                    kwargs["max_tokens"] = 32000  # thinking counts towards the limit; a 25-track mix has used 15,000
+                if json_mode:
+                    kwargs["response_format"] = {"type": "json_object"}
         response = self._client.chat.completions.create(
             model=model,
             messages=[
@@ -182,7 +206,14 @@ class LLMClient:
         )
         logger.debug("OpenAI-compatible response received")
 
-        content = _text_content(response.choices[0].message.content)
+        if not getattr(response, "choices", None):
+            raise RuntimeError(f"{model} returned no choices")
+        choice = response.choices[0]
+        if getattr(choice, "finish_reason", None) == "length":
+            logger.warning("OpenAI-compatible response truncated (finish_reason=length) for %s", model)
+            raise RuntimeError(f"{model} response was truncated (hit token limit); try fewer tracks")
+
+        content = _text_content(choice.message.content)
         # Use getattr for safe token access (custom providers may omit usage)
         input_tokens = getattr(response.usage, "prompt_tokens", 0) if response.usage else 0
         output_tokens = getattr(response.usage, "completion_tokens", 0) if response.usage else 0
@@ -194,7 +225,8 @@ class LLMClient:
         )
 
     def _complete_gemini(
-        self, prompt: str, system: str, model: str, effort: str | None = None, max_retries: int = 3
+        self, prompt: str, system: str, model: str, effort: str | None = None,
+        max_retries: int = 3, json_mode: bool = False,
     ) -> LLMResponse:
         """Make a completion request to Google Gemini with retry logic.
 
@@ -209,21 +241,32 @@ class LLMClient:
         thinking = (
             genai_types.ThinkingConfig(thinking_level=effort) if effort and version and int(version[1]) >= 3 else None
         )
+        cfg_kwargs: dict[str, Any] = {
+            "system_instruction": system,
+            "thinking_config": thinking,
+        }
+        if json_mode:
+            cfg_kwargs["response_mime_type"] = "application/json"
 
         for attempt in range(max_retries):
             logger.info("Calling Gemini API (attempt %d/%d) with %d char prompt",
                        attempt + 1, max_retries, len(prompt))
 
-            response = self._client.models.generate_content(
-                model=model,
-                contents=prompt,
-                config=genai_types.GenerateContentConfig(
-                    system_instruction=system,
-                    thinking_config=thinking,
-                    # Don't set max_output_tokens - let the model use what it needs
-                    # This avoids truncation from thinking token consumption
-                ),
-            )
+            try:
+                response = self._client.models.generate_content(
+                    model=model,
+                    contents=prompt,
+                    config=genai_types.GenerateContentConfig(**cfg_kwargs),
+                )
+            except Exception as e:
+                if _is_transient_llm_error(e) and attempt + 1 < max_retries:
+                    last_error = str(e)
+                    delay = (2 ** attempt) + random.uniform(0.1, 0.6)
+                    logger.warning("Gemini transient error (attempt %d/%d): %s; retrying in %.1fs",
+                                   attempt + 1, max_retries, e, delay)
+                    time.sleep(delay)
+                    continue
+                raise
 
             # Check finish reason
             finish_reason = None
@@ -247,12 +290,16 @@ class LLMClient:
                 logger.warning("Gemini response truncated (MAX_TOKENS), attempt %d/%d",
                              attempt + 1, max_retries)
                 last_error = "Response truncated due to MAX_TOKENS"
+                if attempt + 1 < max_retries:
+                    time.sleep((2 ** attempt) + random.uniform(0.1, 0.5))
                 continue
 
             if not content or len(content.strip()) < 10:
                 logger.warning("Gemini returned empty/minimal response, attempt %d/%d",
                              attempt + 1, max_retries)
                 last_error = "Empty or minimal response"
+                if attempt + 1 < max_retries:
+                    time.sleep((2 ** attempt) + random.uniform(0.1, 0.5))
                 continue
 
             # Success - return the response
@@ -266,7 +313,9 @@ class LLMClient:
         # All retries exhausted
         raise RuntimeError(f"Gemini API failed after {max_retries} attempts: {last_error}")
 
-    def _complete_ollama(self, prompt: str, system: str, model: str, effort: str | None = None) -> LLMResponse:
+    def _complete_ollama(
+        self, prompt: str, system: str, model: str, effort: str | None = None, json_mode: bool = False
+    ) -> LLMResponse:
         """Make a completion request to Ollama.
 
         Args:
@@ -321,8 +370,10 @@ class LLMClient:
             model=model,
         )
 
-    def _complete(self, prompt: str, system: str, model: str, effort: str | None = None) -> LLMResponse:
-        """Make a completion request to the configured provider.
+    def _complete(
+        self, prompt: str, system: str, model: str, effort: str | None = None, json_mode: bool = False
+    ) -> LLMResponse:
+        """Make a completion request to the configured provider with retries for transient failures.
 
         effort ("low", "medium", "high") overrides the model's reasoning effort where the model supports one.
         """
@@ -343,126 +394,104 @@ class LLMClient:
         if self.provider in cloud_names and not self.config.api_key:
             raise RuntimeError(f"No API key is set for {cloud_names[self.provider]}. Add one in Settings.")
 
-        try:
-            response = complete(prompt, system, model, effort)
-        except _TIMEOUT_ERRORS as e:
-            seconds = self.config.request_timeout
-            waited = f"{seconds} seconds" if seconds < 120 else f"{seconds / 60:g} minutes"
-            raise RuntimeError(
-                f"The AI didn't respond within {waited}. Raise Request Timeout in "
-                "Settings, or send fewer tracks to the AI."
-            ) from e
+        extra = {"json_mode": True} if json_mode else {}
+        response = None
+        for attempt in range(3):
+            try:
+                response = complete(prompt, system, model, effort, **extra)
+                break
+            except _TIMEOUT_ERRORS as e:
+                seconds = self.config.request_timeout
+                waited = f"{seconds} seconds" if seconds < 120 else f"{seconds / 60:g} minutes"
+                raise RuntimeError(
+                    f"The AI didn't respond within {waited}. Raise Request Timeout in "
+                    "Settings, or send fewer tracks to the AI."
+                ) from e
+            except Exception as e:
+                if _is_transient_llm_error(e) and attempt < 2 and self.provider != "gemini":
+                    delay = (2 ** attempt) + random.uniform(0.1, 0.6)
+                    logger.warning("%s transient error (attempt %d/3): %s; retrying in %.1fs",
+                                   self.provider, attempt + 1, e, delay)
+                    time.sleep(delay)
+                    continue
+                raise
+        assert response is not None
         response.local = self.provider in ("ollama", "custom")
         return response
 
-    def analyze(self, prompt: str, system: str, effort: str | None = None) -> LLMResponse:
-        """Use the analysis model for understanding tasks.
-
-        Args:
-            prompt: User prompt to analyze
-            system: System prompt with instructions
-            effort: Reasoning effort override ("low", "medium", "high"), for models that support one
-
-        Returns:
-            LLMResponse with content and token counts
-        """
+    def analyze(self, prompt: str, system: str, effort: str | None = None, json_mode: bool = False) -> LLMResponse:
+        """Use the analysis model for understanding tasks."""
         model = self.config.model_analysis
-        return self._complete(prompt, system, model, effort)
+        return self._complete(prompt, system, model, effort, json_mode=json_mode)
 
-    def generate(self, prompt: str, system: str) -> LLMResponse:
+    def generate(self, prompt: str, system: str, json_mode: bool = False) -> LLMResponse:
         """Use the generation model for track selection.
 
         If smart_generation is enabled, uses the analysis model instead.
-
-        Args:
-            prompt: User prompt for generation
-            system: System prompt with instructions
-
-        Returns:
-            LLMResponse with content and token counts
         """
         if self.config.smart_generation:
             model = self.config.model_analysis
         else:
             model = self.config.model_generation
-        return self._complete(prompt, system, model)
+        return self._complete(prompt, system, model, json_mode=json_mode)
 
     def _extract_json_bounds(self, content: str) -> str | None:
-        """Extract JSON array or object from content with extra text.
+        """Extract the first valid JSON array or object from content with extra text.
 
-        Finds the first [ or { and its matching closing bracket,
-        properly handling nested structures and strings.
-
-        Args:
-            content: Raw content that may contain JSON with extra text
-
-        Returns:
-            Extracted JSON string, or None if no valid JSON found
+        Skips incidental bracketed text in prose like "Here are [25] tracks: [{...}]".
         """
-        # Find start of JSON
-        start_idx = -1
-        open_char = None
-        close_char = None
-
-        for i, c in enumerate(content):
-            if c == '[':
-                start_idx = i
-                open_char = '['
-                close_char = ']'
-                break
-            elif c == '{':
-                start_idx = i
-                open_char = '{'
-                close_char = '}'
-                break
-
-        if start_idx == -1:
-            return None
-
-        # Track bracket depth, handling strings
-        depth = 0
-        in_string = False
-        escape_next = False
-
-        for i in range(start_idx, len(content)):
-            c = content[i]
-
-            if escape_next:
-                escape_next = False
+        fallback: str | None = None
+        i = 0
+        n = len(content)
+        while i < n:
+            if content[i] not in ("[", "{"):
+                i += 1
                 continue
-
-            if c == '\\' and in_string:
-                escape_next = True
-                continue
-
-            if c == '"' and not escape_next:
-                in_string = not in_string
-                continue
-
-            if in_string:
-                continue
-
-            if c == open_char:
-                depth += 1
-            elif c == close_char:
-                depth -= 1
-                if depth == 0:
-                    return content[start_idx:i + 1]
-
-        return None
+            start_idx = i
+            open_char = content[i]
+            close_char = "]" if open_char == "[" else "}"
+            depth = 0
+            in_string = False
+            escape_next = False
+            matched_end = -1
+            for j in range(start_idx, n):
+                c = content[j]
+                if escape_next:
+                    escape_next = False
+                    continue
+                if c == "\\" and in_string:
+                    escape_next = True
+                    continue
+                if c == '"' and not escape_next:
+                    in_string = not in_string
+                    continue
+                if in_string:
+                    continue
+                if c == open_char:
+                    depth += 1
+                elif c == close_char:
+                    depth -= 1
+                    if depth == 0:
+                        matched_end = j
+                        break
+            if matched_end != -1:
+                candidate = content[start_idx : matched_end + 1]
+                if fallback is None:
+                    fallback = candidate
+                try:
+                    parsed = json.loads(candidate)
+                    # Prefer structured objects/arrays over trivial bracketed prose like [25]
+                    if isinstance(parsed, dict) or (isinstance(parsed, list) and any(isinstance(x, (dict, list)) for x in parsed)):
+                        return candidate
+                except json.JSONDecodeError:
+                    pass
+                i = matched_end + 1
+            else:
+                i += 1
+        return fallback
 
     def parse_json_response(self, response: LLMResponse) -> Any:
-        """Parse JSON from LLM response, handling common issues.
-
-        Args:
-            response: LLM response to parse
-
-        Returns:
-            Parsed JSON data
-
-        Raises:
-            ValueError: If JSON cannot be parsed
-        """
+        """Parse JSON from LLM response, handling common issues."""
         content = response.content.strip()
 
         # Check for empty response first
@@ -484,29 +513,28 @@ class LLMClient:
                 content = match.group(1).strip()
 
         # Replace curly/smart quotes with straight quotes (common LLM issue)
-        content = content.replace('"', '"').replace('"', '"')
-        content = content.replace(''', "'").replace(''', "'")
+        content = content.replace("\u201c", '"').replace("\u201d", '"')
+        content = content.replace("\u2018", "'").replace("\u2019", "'")
 
         try:
             return json.loads(content)
         except json.JSONDecodeError as e:
             original_error = e
 
-            # Strategy 1: If "Extra data" error, try to extract just the JSON portion
-            if "Extra data" in str(e):
-                extracted = self._extract_json_bounds(content)
-                if extracted:
-                    try:
-                        return json.loads(extracted)
-                    except json.JSONDecodeError:
-                        pass  # Continue to next strategy
+            # Strategy 1: Extract the JSON block from surrounding prose
+            extracted = self._extract_json_bounds(content)
+            if extracted:
+                try:
+                    return json.loads(extracted)
+                except json.JSONDecodeError:
+                    pass  # Continue to next strategy
 
             # Strategy 2: Use json-repair library to fix common LLM JSON issues
-            # (trailing commas, unescaped quotes, single quotes, etc.)
             try:
                 repaired = repair_json(content, return_objects=True)
-                logger.debug("JSON repair succeeded for malformed LLM response")
-                return repaired
+                if isinstance(repaired, (dict, list)):
+                    logger.debug("JSON repair succeeded for malformed LLM response")
+                    return repaired
             except Exception:
                 pass  # Fall through to error
 

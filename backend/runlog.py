@@ -6,8 +6,8 @@ timings, and what came out (tracks with reason, tempo, key, energy). When the ne
 playlist, its listening report is logged with the same run_id, so picks can be compared with what was skipped.
 `tools/analyse_runs.py` reads them.
 
-Files live in LOG_DIR (default data/logs): runs.jsonl, refreshes.jsonl, feedback.jsonl, and mediasage.log for
-the ordinary log. Each JSONL file rotates at 20 MB and keeps four old copies.
+Files live in LOG_DIR (default data/logs): runs.jsonl, refreshes.jsonl, feedback.jsonl, plays.jsonl and
+mediasage.log for the ordinary log. Each JSONL file rotates at 20 MB and keeps four old copies.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 
 MAX_BYTES = 20 * 1024 * 1024
 KEEP = 4
+_TAIL_CHUNK = 65536
 _lock = threading.Lock()
 
 
@@ -53,6 +54,28 @@ def _rotate(path: Path) -> None:
     path.replace(path.with_suffix(".1.jsonl"))
 
 
+def _iter_lines_reversed(path: Path):
+    """Yield lines from EOF to BOF in fixed-size chunks so large JSONL files are never read wholly into RAM."""
+    if not path.exists():
+        return
+    with path.open("rb") as f:
+        f.seek(0, os.SEEK_END)
+        pos = f.tell()
+        carry = b""
+        while pos > 0:
+            read_size = min(_TAIL_CHUNK, pos)
+            pos -= read_size
+            f.seek(pos)
+            chunk = f.read(read_size) + carry
+            lines = chunk.split(b"\n")
+            carry = lines[0]
+            for raw in reversed(lines[1:]):
+                if raw:
+                    yield raw.decode("utf-8", errors="replace")
+        if carry:
+            yield carry.decode("utf-8", errors="replace")
+
+
 def write(kind: str, record: dict[str, Any]) -> None:
     """Append one record to <kind>.jsonl. Never raises: logging must not break a run."""
     try:
@@ -67,22 +90,24 @@ def write(kind: str, record: dict[str, Any]) -> None:
 
 
 def read(kind: str, limit: int = 50, **match: Any) -> list[dict[str, Any]]:
-    """The newest `limit` records of <kind>.jsonl (newest first), optionally only where field == value."""
-    path = log_dir() / f"{kind}.jsonl"
-    if not path.exists():
-        return []
+    """The newest `limit` records of <kind>.jsonl (newest first), continuing into rotated .1/.2 copies."""
+    base = log_dir() / f"{kind}.jsonl"
+    files = [base] + [base.with_suffix(f".{i}.jsonl") for i in range(1, KEEP + 1)]
     out: list[dict[str, Any]] = []
-    with path.open(encoding="utf-8") as f:
-        lines = f.readlines()
-    for line in reversed(lines):
-        try:
-            rec = json.loads(line)
-        except ValueError:
-            continue
-        if all(rec.get(k) == v for k, v in match.items() if v is not None):
-            out.append(rec)
-            if len(out) >= limit:
-                break
+    filters = [(k, v) for k, v in match.items() if v is not None]
+    with _lock:
+        for path in files:
+            if not path.exists():
+                continue
+            for line in _iter_lines_reversed(path):
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if all(rec.get(k) == v for k, v in filters):
+                    out.append(rec)
+                    if len(out) >= limit:
+                        return out
     return out
 
 
@@ -91,19 +116,21 @@ def recent_tracks(hours: float = 36, now: datetime | None = None) -> list[dict[s
 
     Each schedule already avoids its own previous run; this keeps the favourites from turning up in every
     playlist of the same day (on 2026-12-20 one song was in all three)."""
-    cutoff = (now or datetime.now(timezone.utc)) - timedelta(hours=hours)
+    ref = now or datetime.now(timezone.utc)
+    cutoff = ref - timedelta(hours=hours)
     out: list[dict[str, Any]] = []
-    for rec in read("runs", limit=200):
+    for rec in read("runs", limit=1000):
         try:
             at = datetime.fromisoformat(rec.get("at", ""))
         except ValueError:
             continue
         if at < cutoff:
             break
-        if rec.get("outcome") == "ok":
+        if rec.get("outcome") == "ok" and not rec.get("test"):  # "test": a trial, nobody heard it
             out += [{"rating_key": str(t.get("rating_key") or ""), "artist": t.get("artist"), "title": t.get("title"),
-                     "run": rec.get("run_id"), "schedule": rec.get("schedule"), "title_run": rec.get("title"),
-                     "hours_ago": ((now or datetime.now(timezone.utc)) - at).total_seconds() / 3600}
+                     "run": rec.get("run_id"), "schedule": rec.get("schedule"),
+                     "schedule_id": rec.get("schedule_id"), "title_run": rec.get("title"),
+                     "hours_ago": (ref - at).total_seconds() / 3600}
                     for t in rec.get("tracks") or []]
     return out
 

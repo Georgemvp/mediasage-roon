@@ -260,3 +260,37 @@ def test_calibration_file_reproduces_mediasage_energy_and_valence(tmp_path, monk
     for k in list(emb)[:200]:
         assert abs(apply_head(cal["energy"], emb[k]) - energy[k]) < 0.02
         assert abs(apply_head(cal["valence"], emb[k]) - valence[k]) < 0.02
+
+
+# ---------------------------------------------------------------- which vector a track gets
+
+def _candidate(album, length, vector):
+    return (album, length) + (None,) * 12 + (vector,)
+
+
+def test_vector_comes_from_the_live_copy_when_the_best_match_has_none():
+    moved, live, other = _candidate("The Miracle", 300.0, None), _candidate("Greatest Hits", 301.0, b"live"), _candidate("Live", 420.0, b"other")
+    best = audio._best([moved, live, other], "The Miracle", 300.0)
+    assert best is moved
+    assert audio._with_vector(best, [moved, live, other], 300.0) == b"live"
+    assert audio._with_vector(best, [moved, other], 300.0) is None       # another recording
+
+
+def test_title_and_length_match_when_the_artist_is_written_differently():
+    a, b = _candidate("Pastoral Impressions", 95.0, b"a"), _candidate("Other", 140.0, b"b")
+    long_title = "24preludesop34no15indflatmajor"
+    assert audio._by_title([a, b], long_title, "Something else", 96.0) == [a]
+    assert audio._by_title([a, b], "warpworm", "Something else", 95.0) == []
+    assert audio._by_title([a, b], "warpworm", "Pastoral Impressions", 95.0) == [a]
+    assert audio._by_title([a, b], long_title, "Pastoral Impressions", None) == []
+
+
+def test_a_noted_hash_without_its_vector_is_repaired():
+    conn = audio._conn()
+    row = {c: None for c in audio._FEATURE_COLUMNS} | {"rating_key": "1", "bpm": 100.0, "embedding": None}
+    audio._write_features(conn, {"1": row}, [])
+    vector = _emb(np.ones(512))
+    conn.execute("UPDATE audio_features SET emb_hash = ?", (audio._emb_hash(vector),))
+    audio._write_features(conn, {"1": row | {"embedding": vector}}, [])
+    assert conn.execute("SELECT embedding FROM audio_features").fetchone()[0] == vector
+    conn.close()

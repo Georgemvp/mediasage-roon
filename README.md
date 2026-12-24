@@ -57,6 +57,25 @@
 > it was listened to (`GET /api/schedules/{id}/history`, `/tracks`); `POST /api/feedback` gives a thumbs up
 > (Plex rating 10) or down (never again in that playlist, removed now); `GET /api/listening/week` summarises the
 > week. Refreshed playlists get a cover from their own album art with the moment on it (`backend/covers.py`).
+> `genre_hint: true` on a generate request says the genres were guessed from the prompt. The AI then also names artists that
+> fit; their tracks always join the pool with a head start, and when fewer than 500 tracks carry the guessed genres every
+> track in those decades may take part (`backend/widen.py`). In a blind comparison (three to five requests, three rounds,
+> judged by a larger model) this scored 92 against 82 for the genre filter alone. One track per artist, up to three by an
+> artist the request names.
+>
+> **No vocals:** "zonder zang", "instrumentaal" or "no vocals" in a request keeps only tracks that measure as instrumental
+> (0.55 or more; Paul Desmond scores 0.56-0.85, Nat King Cole and Queen stay below 0.5).
+>
+> **No repeats:** a playlist does not get its own songs again for 14 days, a scheduled one not those of any other playlist
+> either (`variety.songs_to_skip`), nor anything you heard
+> in the last 14 days or any playlist had in the last 36 hours, as long as the pool can spare them. A smaller candidate list
+> (800 instead of 2000) was neither clearly faster nor more varied, so 2000 stays. Run-log lines with `"test": true` do not count.
+>
+> Replacing a playlist keeps the tracks that are
+> in both versions, in the new order (they used to disappear).
+>
+> To adjust a playlist, pass `keep_keys` (tracks that stay) and `leave_out_keys` (tracks that must not come back).
+>
 > `PLAYLIST_LANGUAGE` (e.g. `Dutch`) fixes the language of titles, narratives and reasons. With Roon,
 > MediaSage registers as an extension (enable once in Roon: Settings -> Extensions; `ROON_CORE_HOST`,
 > `ROON_CORE_PORT`, `ROON_CONTROL=off`) and `POST /api/roon/play` starts a playlist on a zone.
@@ -85,6 +104,14 @@
 > penalty that fades, and scheduled mixes take at most one track per artist (a second only when the picks fall
 > short; `match.artist_repeats` in the run log). The habit hint for a weekday + daypart is a small bonus (0.4).
 > A library sync leaves out tracks Plex marked as deleted (file gone).
+>
+> **Taste model** (`backend/taste.py`): learns which *sound* you choose from what you listen to. A logistic model on
+> the CLAP vectors, trained on the tracks you played in the last two years (ListenBrainz listens and Roon plays to
+> the end; skips count as "no") against the rest of the library, retrained as new listens come in. At every
+> training it first predicts your last 14 days from what came before (AUC, kept per day in `taste_history`, shown in
+> `/api/health` -> `taste`); a model per daypart joins only where it predicts better. The 5,000 tracks that sound
+> most like you get a bonus (up to 0.5). The whole ListenBrainz history is fetched once in the background
+> (`listening.backfill()`; the regular sync only reads new listens).
 >
 > **ListenBrainz recommendations** (`backend/lb_recs.py`): once a day the 1000 collaborative-filtering
 > recommendations for `LISTENBRAINZ_USER` and the latest *Weekly Exploration* playlist are matched to the library.
@@ -712,6 +739,11 @@ Fork additions:
 | `/api/schedules/{id}/cover` | POST | Make the playlist's cover again from its current tracks |
 | `/api/roon` | GET | Roon export folder, extension connection and zones |
 | `/api/roon/play` | POST | Start a playlist on a Roon zone |
+| `/api/roon/now` | GET | What the zones are playing, matched to the library |
+| `/api/listening/ideas` | GET | Artists to suggest: usual at this moment, lately on repeat, long not heard |
+| `/api/listening/recent` | GET | Last heard tracks and artists of the month (ListenBrainz + Roon, never Plex plays) |
+| `/api/tracks/sound?keys=` | GET | Tempo, key and energy per track |
+| `/api/roon/playlist?title=` | GET | The track titles Roon has for a playlist right now (read-only, no zone involved) |
 | `/api/library/stats/cached` | GET | Genre/decade statistics from the local cache (no Plex round-trip) |
 | `/api/external-art` | GET | Proxy external album art (Cover Art Archive) |
 

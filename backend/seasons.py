@@ -159,12 +159,15 @@ def keywords(day: date) -> list[str]:
 
 
 def keyword_tracks(pool: Iterable[Any], day: date, mode: str, rng: random.Random | None = None) -> list[Any]:
-    """Pool tracks whose title or album names the moment (Christmas songs, winter songs...), sampled."""
+    """Pool tracks whose title or album names the moment (word-boundary matched), sampled."""
     limit = KEYWORD_POOL.get(mode, 0)
     words = keywords(day)
     if not limit or not words:
         return []
-    hits = [t for t in pool if any(w in f"{t.title} {t.album}".lower() for w in words)]
+    import re
+
+    pattern = re.compile(r"\b(?:" + "|".join(re.escape(w) for w in words) + r")\b", re.IGNORECASE)
+    hits = [t for t in pool if pattern.search(f"{t.title} {t.album}")]
     rng = rng or random.Random()
     return rng.sample(hits, min(limit, len(hits)))
 

@@ -24,9 +24,14 @@ logger = logging.getLogger(__name__)
 DATA_DIR = Path(__file__).parent.parent / "data"
 DB_PATH = DATA_DIR / "library_cache.db"
 
-# Patterns for detecting live recordings (same as plex_client.py)
+# Patterns for detecting live recordings (same as plex_client.py; avoids "Live Forever", "Live and Let Die")
 DATE_PATTERN = r"\d{4}[-/]\d{2}[-/]\d{2}"
-LIVE_KEYWORDS = r"\b(?:live|concert|sbd|bootleg)\b"
+LIVE_KEYWORDS = (
+    r"[\(\[][^\)\]]*\blive\b[^\)\]]*[\)\]]"
+    r"|\s[-–—]\s.*\blive\b"
+    r"|\blive\s+(?:at|in|from|on|version|recording|session|album|concert|bootleg|\d{4})\b"
+    r"|\b(?:in\s+concert|concert|unplugged|sbd|soundboard|bootleg|bbc\s+sessions?)\b"
+)
 
 # Batch size for sync operations (smaller = more frequent progress updates)
 SYNC_BATCH_SIZE = 500
@@ -72,8 +77,18 @@ def _is_live_version(title: str, album: str) -> bool:
     return False
 
 
+_initialized_dbs: set[str] = set()
+_stats_cache: dict[str, Any] = {"key": None, "data": None}
+
+
+def invalidate_caches() -> None:
+    """Clear in-memory stats caches after track sync or cache clear."""
+    _stats_cache["key"] = None
+    _stats_cache["data"] = None
+
+
 def get_db_connection() -> sqlite3.Connection:
-    """Get a database connection with WAL mode enabled.
+    """Get a database connection with tuned WAL pragmas.
 
     Returns:
         sqlite3.Connection with row_factory set for dict-like access
@@ -83,11 +98,11 @@ def get_db_connection() -> sqlite3.Connection:
     conn = sqlite3.connect(str(DB_PATH), timeout=30.0)
     conn.row_factory = sqlite3.Row
 
-    # Enable WAL mode for concurrent reads during writes
-    conn.execute("PRAGMA journal_mode=WAL")
-    # Set busy timeout for lock contention
-    conn.execute("PRAGMA busy_timeout=5000")
-    # Enable foreign keys (good practice)
+    # Match Python timeout (30s) and optimize WAL throughput
+    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute("PRAGMA cache_size=-16000")
     conn.execute("PRAGMA foreign_keys=ON")
 
     return conn
@@ -246,6 +261,33 @@ def init_schema(conn: sqlite3.Connection) -> bool:
     # Index on parent_rating_key (must come after migration adds the column)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tracks_parent_key ON tracks(parent_rating_key)")
 
+    # Normalized lookup columns + normalized genre table + saved presets (non-breaking)
+    track_cols = {row[1] for row in conn.execute("PRAGMA table_info(tracks)")}
+    for col in ("norm_artist TEXT", "primary_artist TEXT", "norm_title TEXT"):
+        col_name = col.split()[0]
+        if col_name not in track_cols:
+            conn.execute(f"ALTER TABLE tracks ADD COLUMN {col}")
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS track_genres (
+            rating_key TEXT NOT NULL,
+            genre TEXT NOT NULL,
+            PRIMARY KEY (rating_key, genre)
+        );
+        CREATE INDEX IF NOT EXISTS idx_track_genres_genre ON track_genres(genre);
+        CREATE INDEX IF NOT EXISTS idx_tracks_norm_lookup ON tracks(norm_artist, norm_title);
+        CREATE INDEX IF NOT EXISTS idx_tracks_primary_lookup ON tracks(primary_artist, norm_title);
+        CREATE INDEX IF NOT EXISTS idx_tracks_norm_title ON tracks(norm_title);
+        CREATE INDEX IF NOT EXISTS idx_tracks_artist_lower ON tracks(LOWER(artist));
+        CREATE INDEX IF NOT EXISTS idx_tracks_user_rating ON tracks(user_rating);
+        CREATE TABLE IF NOT EXISTS presets (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            filters JSON,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+    """)
+
     conn.commit()
     return migrated
 
@@ -260,25 +302,156 @@ CACHE_VERSION = 3
 
 
 def ensure_db_initialized() -> sqlite3.Connection:
-    """Ensure database exists and schema is initialized.
-
-    Returns:
-        Initialized database connection
-    """
+    """Ensure database exists, WAL mode is enabled, and schema is initialized once per DB path."""
     global _schema_initialized, _migration_applied
     conn = get_db_connection()
+    db_key = str(DB_PATH)
 
-    # Only initialize schema once per process; lock prevents races on startup
+    # Respect tests that reset _schema_initialized = False
     if not _schema_initialized:
         with _schema_lock:
             if not _schema_initialized:
+                _initialized_dbs.clear()
+                invalidate_caches()
+                import sys
+
+                for mod_name in ("backend.audio", "backend.listening", "backend.lb_recs", "backend.discovery", "backend.roon_plays", "backend.taste"):
+                    m = sys.modules.get(mod_name)
+                    if m is not None and hasattr(m, "_ensured_dbs"):
+                        m._ensured_dbs.clear()
+                conn.execute("PRAGMA journal_mode=WAL")
                 migrated = init_schema(conn)
-                # A new or empty database has nothing to rebuild
                 has_tracks = conn.execute("SELECT 1 FROM tracks LIMIT 1").fetchone() is not None
                 _migration_applied = migrated and has_tracks
                 _schema_initialized = True
+                _initialized_dbs.add(db_key)
+    elif db_key not in _initialized_dbs:
+        with _schema_lock:
+            if db_key not in _initialized_dbs:
+                conn.execute("PRAGMA journal_mode=WAL")
+                init_schema(conn)
+                _initialized_dbs.add(db_key)
 
     return conn
+
+
+def _norm_fields(artist: str | None, title: str | None) -> tuple[str, str, str]:
+    from backend import audio
+
+    a = artist or ""
+    t = title or ""
+    return audio.norm_artist(a), audio.primary_artist(a), audio.norm_title(t)
+
+
+def backfill_indexes(batch_size: int = 5000) -> dict[str, int]:
+    """Populate norm_artist/primary_artist/norm_title and track_genres for existing rows in short transactions."""
+    conn = ensure_db_initialized()
+    norm_updated = 0
+    genres_added = 0
+    try:
+        while True:
+            rows = conn.execute(
+                "SELECT rating_key, artist, title FROM tracks WHERE norm_title IS NULL LIMIT ?",
+                (batch_size,),
+            ).fetchall()
+            if not rows:
+                break
+            updates = []
+            for rk, artist, title in rows:
+                na, pa, nt = _norm_fields(artist, title)
+                updates.append((na, pa, nt, rk))
+            conn.executemany(
+                "UPDATE tracks SET norm_artist = ?, primary_artist = ?, norm_title = ? WHERE rating_key = ?",
+                updates,
+            )
+            conn.commit()
+            norm_updated += len(updates)
+
+        has_tracks = conn.execute("SELECT 1 FROM tracks LIMIT 1").fetchone() is not None
+        has_tg = conn.execute("SELECT 1 FROM track_genres LIMIT 1").fetchone() is not None
+        if has_tracks and not has_tg:
+            last_rk = ""
+            while True:
+                rows = conn.execute(
+                    "SELECT rating_key, genres FROM tracks WHERE rating_key > ? AND genres IS NOT NULL AND genres != '' "
+                    "ORDER BY rating_key LIMIT ?",
+                    (last_rk, batch_size),
+                ).fetchall()
+                if not rows:
+                    break
+                last_rk = rows[-1][0]
+                pairs: list[tuple[str, str]] = []
+                for rk, raw_g in rows:
+                    try:
+                        gs = json.loads(raw_g)
+                    except (ValueError, TypeError):
+                        continue
+                    for g in gs:
+                        if g:
+                            pairs.append((rk, g))
+                if pairs:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO track_genres (rating_key, genre) VALUES (?, ?)",
+                        pairs,
+                    )
+                    conn.commit()
+                    genres_added += len(pairs)
+        invalidate_caches()
+        return {"norm_updated": norm_updated, "genres_added": genres_added}
+    finally:
+        conn.close()
+
+
+def match_track_key(artist: str, title: str, mbid: str | None = None) -> dict[str, str] | None:
+    """Fast indexed SQL track lookup (0 MB RAM, <1 ms). Returns {"rating_key", "album_key"} or None."""
+    conn = ensure_db_initialized()
+    try:
+        if mbid:
+            try:
+                row = conn.execute(
+                    "SELECT t.rating_key, t.parent_rating_key FROM audio_features af "
+                    "JOIN tracks t ON t.rating_key = af.rating_key WHERE af.mbid = ? LIMIT 1",
+                    (mbid,),
+                ).fetchone()
+                if row:
+                    return {"rating_key": row[0], "album_key": row[1] or ""}
+            except sqlite3.OperationalError:
+                pass
+        na, pa, nt = _norm_fields(artist, title)
+        if not nt:
+            return None
+        row = conn.execute(
+            "SELECT rating_key, parent_rating_key FROM tracks WHERE norm_artist = ? AND norm_title = ? LIMIT 1",
+            (na, nt),
+        ).fetchone()
+        if not row and pa:
+            row = conn.execute(
+                "SELECT rating_key, parent_rating_key FROM tracks WHERE primary_artist = ? AND norm_title = ? LIMIT 1",
+                (pa, nt),
+            ).fetchone()
+        if not row and na:
+            cands = conn.execute(
+                "SELECT rating_key, parent_rating_key, norm_artist FROM tracks WHERE norm_title = ? LIMIT 25",
+                (nt,),
+            ).fetchall()
+            fits = [(r[0], r[1]) for r in cands if r[2] and (na in r[2] or r[2] in na)]
+            if len(fits) == 1:
+                row = fits[0]
+        if row:
+            return {"rating_key": row[0], "album_key": row[1] or ""}
+        # Fallback if norm_title has not been backfilled yet
+        has_null = conn.execute("SELECT 1 FROM tracks WHERE norm_title IS NULL LIMIT 1").fetchone()
+        if has_null:
+            from backend import listening
+
+            idx = listening._library_index(conn)
+            rk = listening.match_key(idx, artist, title, mbid)
+            if rk:
+                r = conn.execute("SELECT parent_rating_key FROM tracks WHERE rating_key = ?", (rk,)).fetchone()
+                return {"rating_key": rk, "album_key": (r[0] or "") if r else ""}
+        return None
+    finally:
+        conn.close()
 
 
 def get_sync_state() -> dict[str, Any]:
@@ -334,6 +507,20 @@ def set_user_rating(rating_key: str, rating: int | None) -> None:
         conn.commit()
     finally:
         conn.close()
+
+
+def get_tracks_by_keys(keys: list[str]) -> list[dict[str, Any]]:
+    """Fork addition: cached tracks by rating key, in the order asked for; unknown keys are left out."""
+    keys = list(dict.fromkeys(keys))[:900]
+    if not keys:
+        return []
+    conn = ensure_db_initialized()
+    try:
+        rows = conn.execute(f"SELECT * FROM tracks WHERE rating_key IN ({','.join('?' * len(keys))})", keys).fetchall()
+    finally:
+        conn.close()
+    found = {row["rating_key"]: {**dict(row), "genres": json.loads(row["genres"] or "[]")} for row in rows}
+    return [found[k] for k in keys if k in found]
 
 
 def user_ratings(keys: list[str]) -> dict[str, int]:
@@ -470,13 +657,29 @@ def get_tracks_by_filters(
 
         conditions.extend(_artist_conditions(artists, exclude_artists, params))
 
-        # Build query
+        # Build query — use normalized track_genres in SQL when populated for faster filtering
+        has_tg = bool(genres) and (conn.execute("SELECT 1 FROM track_genres LIMIT 1").fetchone() is not None)
+        genre_match = None
+        if genres:
+            genre_match = genre_filter(genres, include_untagged)
+            if has_tg:
+                marks = ",".join("?" for _ in genres)
+                if include_untagged:
+                    conditions.append(
+                        f"(EXISTS (SELECT 1 FROM track_genres tg WHERE tg.rating_key = tracks.rating_key "
+                        f"AND LOWER(tg.genre) IN ({marks})) OR genres IS NULL OR genres IN ('', '[]'))"
+                    )
+                else:
+                    conditions.append(
+                        f"EXISTS (SELECT 1 FROM track_genres tg WHERE tg.rating_key = tracks.rating_key "
+                        f"AND LOWER(tg.genre) IN ({marks}))"
+                    )
+                params.extend(g.lower() for g in genres)
+                genre_match = None  # already filtered in SQL
+
         where_clause = " AND ".join(conditions) if conditions else "1=1"
         query = f"SELECT * FROM tracks WHERE {where_clause}"
 
-        # Only apply SQL LIMIT when no genre filter (genre filtering happens in Python)
-        # If genres are specified, we need all matching tracks first, then filter, then sample
-        genre_match = genre_filter(genres, include_untagged)
         if limit > 0 and not genre_match:
             query += " ORDER BY RANDOM() LIMIT ?"
             params.append(limit)
@@ -486,16 +689,12 @@ def get_tracks_by_filters(
 
         for row in rows:
             track = dict(row)
-            # Parse genres JSON
             if track["genres"]:
                 track["genres"] = json.loads(track["genres"])
             else:
                 track["genres"] = []
-
-            # Genre filtering in Python (JSON field doesn't support SQL IN)
             if genre_match and not genre_match(track["genres"]):
                 continue
-
             tracks.append(track)
 
         # Apply limit after genre filtering with random sampling
@@ -512,11 +711,13 @@ def clear_cache() -> None:
     conn = ensure_db_initialized()
     try:
         conn.execute("DELETE FROM tracks")
+        conn.execute("DELETE FROM track_genres")
         conn.execute(
             "UPDATE sync_state SET last_sync_at = NULL, track_count = 0, "
             "sync_duration_ms = NULL WHERE id = 1"
         )
         conn.commit()
+        invalidate_caches()
         logger.info("Cache cleared")
     finally:
         conn.close()
@@ -835,13 +1036,10 @@ def sync_library(
             conn.execute("UPDATE sync_state SET sync_started_at = ? WHERE id = 1", (started_at.isoformat(),))
             conn.commit()
 
-        # Replace the cache in ONE transaction: the delete, the inserts and the
-        # sync_state update are committed together at the end. If the sync fails
-        # or the process is killed partway (e.g. a container restart), SQLite
-        # rolls it back and the previous complete cache is kept. In WAL mode,
-        # readers keep seeing that previous snapshot until the commit.
+        # Stage pages into tracks_staging with per-page commits so concurrent writers are never blocked;
+        # then swap into tracks + track_genres in one short atomic transaction.
         if not incremental:
-            conn.execute("DELETE FROM tracks")
+            _create_staging_tables(conn)
 
         synced_count = 0
         if is_plex:
@@ -858,16 +1056,15 @@ def sync_library(
                     raise SyncCancelled
                 with _sync_lock:
                     _sync_state["phase"] = "processing"
-                # Plex keeps tracks whose file is gone (moved, deleted) until its trash is emptied, marked with
-                # deletedAt; picking one gives Roon a dead entry
                 gone = [str(vars(t).get("ratingKey")) for t in page if _plex_deleted(t)]
                 page = [t for t in page if not _plex_deleted(t)]
                 if gone:
                     conn.executemany("DELETE FROM tracks WHERE rating_key = ?", [(k,) for k in gone])
+                    conn.executemany("DELETE FROM track_genres WHERE rating_key = ?", [(k,) for k in gone])
                     skipped_deleted += len(gone)
                 metadata.load_for(page)
                 to_row = partial(_plex_track_row, metadata.albums, metadata.artists)
-                conn.executemany(_INSERT_TRACK_SQL, [to_row(track) for track in page])
+                _write_staged_or_live(conn, [to_row(track) for track in page], incremental)
                 synced_count += len(page)
                 with _sync_lock:
                     _sync_state["current"] = synced_count
@@ -898,7 +1095,7 @@ def sync_library(
                     raise SyncCancelled
                 batch_data.append(_jellyfin_track_row(track))
                 if len(batch_data) >= SYNC_BATCH_SIZE:
-                    conn.executemany(_INSERT_TRACK_SQL, batch_data)
+                    _write_staged_or_live(conn, batch_data, incremental)
                     synced_count += len(batch_data)
                     batch_data = []
                     with _sync_lock:
@@ -907,13 +1104,12 @@ def sync_library(
                         on_progress(synced_count, total)
                     logger.info("Synced %d/%d tracks", synced_count, total)
             if batch_data:
-                conn.executemany(_INSERT_TRACK_SQL, batch_data)
+                _write_staged_or_live(conn, batch_data, incremental)
                 synced_count += len(batch_data)
                 with _sync_lock:
                     _sync_state["current"] = synced_count
 
-        # A short read or a cache shrinking to under half is a failure, so the rollback keeps the cache
-        # (force accepts the smaller library). A library that really is empty syncs to 0 tracks.
+        # A short read or a cache shrinking to under half is a failure, so the staging drop keeps the cache
         if not incremental:
             if is_plex and expected and total < expected * 0.5:
                 raise RuntimeError(f"read {total} of {expected} tracks Plex reports - keeping the cache")
@@ -931,15 +1127,30 @@ def sync_library(
                 "UPDATE sync_state SET incremental_at = ?, track_count = ? WHERE id = 1",
                 (started_at.isoformat(), track_count),
             )
+            conn.commit()
         else:
             track_count = synced_count
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM tracks")
+            conn.execute(
+                "INSERT INTO tracks (rating_key, title, artist, album, duration_ms, year, genres, "
+                "user_rating, is_live, parent_rating_key, updated_at, view_count, last_viewed_at, "
+                "norm_artist, primary_artist, norm_title) "
+                "SELECT rating_key, title, artist, album, duration_ms, year, genres, "
+                "user_rating, is_live, parent_rating_key, updated_at, view_count, last_viewed_at, "
+                "norm_artist, primary_artist, norm_title FROM tracks_staging"
+            )
+            conn.execute("DELETE FROM track_genres")
+            conn.execute("INSERT INTO track_genres SELECT rating_key, genre FROM track_genres_staging")
             conn.execute(
                 "UPDATE sync_state SET plex_server_id = ?, library_id = ?, last_sync_at = ?, track_count = ?, "
                 "sync_duration_ms = ?, cache_version = ?, sync_started_at = NULL, incremental_at = ? WHERE id = 1",
                 (server_id, library_id, synced_at, synced_count, duration_ms, CACHE_VERSION,
                  started_at.isoformat()),
             )
-        conn.commit()
+            conn.commit()
+            _drop_staging_tables(conn)
+        invalidate_caches()
 
         logger.info("%s complete: %d tracks in %dms (cache %d)", label, synced_count, duration_ms, track_count)
 
@@ -959,6 +1170,8 @@ def sync_library(
         logger.info("Sync cancelled: the media server changed")
         if conn:
             conn.rollback()
+            if not incremental:
+                _drop_staging_tables(conn)
             _clear_sync_marker(conn)
         return {"success": False, "error": "Sync cancelled"}
 
@@ -966,6 +1179,8 @@ def sync_library(
         logger.exception("%s failed: %s", label, e)
         if conn:
             conn.rollback()  # keep the previous complete cache
+            if not incremental:
+                _drop_staging_tables(conn)
             _clear_sync_marker(conn)
         with _sync_lock:
             _sync_state["error"] = str(e)
@@ -1257,45 +1472,45 @@ def get_album_candidates(
 
 
 def get_cached_genre_decade_stats() -> dict[str, list[dict[str, Any]]]:
-    """Get genre and decade stats from the local cache.
-
-    Returns genre/decade lists derived from cached tracks, avoiding a
-    round-trip to the Plex server.
-
-    Returns:
-        Dict with 'genres' and 'decades' lists, each containing
-        {'name': str, 'count': int} dicts sorted by name.
-    """
+    """Get genre and decade stats from the local cache (cached in memory, SQL-aggregated when track_genres is populated)."""
     conn = ensure_db_initialized()
     try:
-        rows = conn.execute("SELECT genres, year FROM tracks").fetchall()
+        st = conn.execute("SELECT last_sync_at, track_count, incremental_at FROM sync_state WHERE id = 1").fetchone()
+        cache_key = (st[0], st[1], st[2]) if st else None
+        if cache_key and _stats_cache["key"] == cache_key and _stats_cache["data"] is not None:
+            return _stats_cache["data"]
 
-        genre_counts: dict[str, int] = {}
-        decade_counts: dict[str, int] = {}
+        has_tg = conn.execute("SELECT 1 FROM track_genres LIMIT 1").fetchone() is not None
+        if has_tg:
+            genre_rows = conn.execute(
+                "SELECT genre, COUNT(*) FROM track_genres GROUP BY genre ORDER BY genre"
+            ).fetchall()
+            genres = [{"name": g, "count": c} for g, c in genre_rows]
+            dec_rows = conn.execute(
+                "SELECT (year / 10) * 10 AS dec, COUNT(*) FROM tracks WHERE year IS NOT NULL "
+                "GROUP BY dec ORDER BY dec"
+            ).fetchall()
+            decades = [{"name": f"{d}s", "count": c} for d, c in dec_rows]
+        else:
+            rows = conn.execute("SELECT genres, year FROM tracks").fetchall()
+            genre_counts: dict[str, int] = {}
+            decade_counts: dict[str, int] = {}
+            for row in rows:
+                if row["genres"]:
+                    for g in json.loads(row["genres"]):
+                        genre_counts[g] = genre_counts.get(g, 0) + 1
+                year = row["year"]
+                if year:
+                    decade_name = f"{(year // 10) * 10}s"
+                    decade_counts[decade_name] = decade_counts.get(decade_name, 0) + 1
+            genres = sorted([{"name": n, "count": c} for n, c in genre_counts.items()], key=lambda x: x["name"])
+            decades = sorted([{"name": n, "count": c} for n, c in decade_counts.items()], key=lambda x: x["name"])
 
-        for row in rows:
-            # Tally genres
-            if row["genres"]:
-                for g in json.loads(row["genres"]):
-                    genre_counts[g] = genre_counts.get(g, 0) + 1
-
-            # Tally decades
-            year = row["year"]
-            if year:
-                decade_start = (year // 10) * 10
-                decade_name = f"{decade_start}s"
-                decade_counts[decade_name] = decade_counts.get(decade_name, 0) + 1
-
-        genres = sorted(
-            [{"name": name, "count": count} for name, count in genre_counts.items()],
-            key=lambda x: x["name"],
-        )
-        decades = sorted(
-            [{"name": name, "count": count} for name, count in decade_counts.items()],
-            key=lambda x: x["name"],
-        )
-
-        return {"genres": genres, "decades": decades}
+        result = {"genres": genres, "decades": decades}
+        if cache_key:
+            _stats_cache["key"] = cache_key
+            _stats_cache["data"] = result
+        return result
     finally:
         conn.close()
 
@@ -1535,3 +1750,138 @@ def track_label(rating_key: str) -> str | None:
     finally:
         conn.close()
     return f"{row[0]} - {row[1]}" if row else None
+
+
+def list_presets() -> list[dict[str, Any]]:
+    """Return saved prompt & filter presets, newest first."""
+    conn = ensure_db_initialized()
+    try:
+        rows = conn.execute(
+            "SELECT id, name, prompt, filters, created_at FROM presets ORDER BY created_at DESC"
+        ).fetchall()
+        out = []
+        for r in rows:
+            try:
+                filters = json.loads(r["filters"]) if r["filters"] else {}
+            except (ValueError, TypeError):
+                filters = {}
+            out.append({
+                "id": r["id"], "name": r["name"], "prompt": r["prompt"],
+                "filters": filters, "created_at": r["created_at"],
+            })
+        return out
+    finally:
+        conn.close()
+
+
+def save_preset(name: str, prompt: str, filters: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Save a prompt & filter preset and return it."""
+    preset_id = secrets.token_hex(8)
+    conn = ensure_db_initialized()
+    try:
+        conn.execute(
+            "INSERT INTO presets (id, name, prompt, filters) VALUES (?, ?, ?, ?)",
+            (preset_id, name.strip(), prompt.strip(), json.dumps(filters or {})),
+        )
+        conn.commit()
+        row = conn.execute(
+            "SELECT id, name, prompt, filters, created_at FROM presets WHERE id = ?", (preset_id,)
+        ).fetchone()
+        return {
+            "id": row["id"], "name": row["name"], "prompt": row["prompt"],
+            "filters": json.loads(row["filters"]) if row["filters"] else {},
+            "created_at": row["created_at"],
+        }
+    finally:
+        conn.close()
+
+
+def delete_preset(preset_id: str) -> bool:
+    """Delete a saved preset by ID."""
+    conn = ensure_db_initialized()
+    try:
+        cur = conn.execute("DELETE FROM presets WHERE id = ?", (preset_id,))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def _sync_genre_rows(rows: list[tuple]) -> list[tuple[str, str]]:
+    """Extract (rating_key, genre) pairs from track insert tuples."""
+    pairs: list[tuple[str, str]] = []
+    for row in rows:
+        rk, raw_g = row[0], row[6]
+        if not raw_g:
+            continue
+        try:
+            gs = json.loads(raw_g)
+        except (ValueError, TypeError):
+            continue
+        for g in gs:
+            if g:
+                pairs.append((rk, g))
+    return pairs
+
+
+def _write_staged_or_live(conn: sqlite3.Connection, rows: list[tuple], incremental: bool) -> None:
+    enriched = []
+    for row in rows:
+        na, pa, nt = _norm_fields(row[2], row[1])
+        enriched.append((*row, na, pa, nt))
+    target_tracks = "tracks" if incremental else "tracks_staging"
+    target_genres = "track_genres" if incremental else "track_genres_staging"
+    conn.executemany(
+        f"INSERT OR REPLACE INTO {target_tracks} "
+        "(rating_key, title, artist, album, duration_ms, year, genres, "
+        "user_rating, is_live, parent_rating_key, view_count, last_viewed_at, "
+        "norm_artist, primary_artist, norm_title) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        enriched,
+    )
+    if incremental and rows:
+        rks = [(r[0],) for r in rows]
+        conn.executemany(f"DELETE FROM {target_genres} WHERE rating_key = ?", rks)
+    gpairs = _sync_genre_rows(rows)
+    if gpairs:
+        conn.executemany(f"INSERT OR IGNORE INTO {target_genres} (rating_key, genre) VALUES (?, ?)", gpairs)
+    if not incremental:
+        # Commit each page into staging so writers (roon_plays, listening, feedback) are never locked out!
+        conn.commit()
+
+
+def _create_staging_tables(conn: sqlite3.Connection) -> None:
+    conn.executescript("""
+        DROP TABLE IF EXISTS tracks_staging;
+        DROP TABLE IF EXISTS track_genres_staging;
+        CREATE TABLE tracks_staging (
+            rating_key TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            artist TEXT NOT NULL,
+            album TEXT NOT NULL,
+            duration_ms INTEGER,
+            year INTEGER,
+            genres TEXT,
+            user_rating INTEGER,
+            is_live BOOLEAN,
+            parent_rating_key TEXT,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            view_count INTEGER DEFAULT 0,
+            last_viewed_at TEXT,
+            norm_artist TEXT,
+            primary_artist TEXT,
+            norm_title TEXT
+        );
+        CREATE TABLE track_genres_staging (
+            rating_key TEXT NOT NULL,
+            genre TEXT NOT NULL,
+            PRIMARY KEY (rating_key, genre)
+        );
+    """)
+
+
+def _drop_staging_tables(conn: sqlite3.Connection) -> None:
+    try:
+        conn.executescript("DROP TABLE IF EXISTS tracks_staging; DROP TABLE IF EXISTS track_genres_staging;")
+    except sqlite3.Error:
+        pass

@@ -97,7 +97,9 @@ def coming(now: datetime | None = None) -> tuple[int, str]:
 
     Scheduled runs are an hour before a daypart (05, 11, 17, 23), so they fill the playlist for the next one.
     """
-    return at((now or datetime.now()) + timedelta(minutes=90))
+    from backend.config import local_tz
+
+    return at((now or datetime.now(local_tz())) + timedelta(minutes=90))
 
 
 def prompt_for(taste: str = "") -> str:

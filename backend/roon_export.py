@@ -18,6 +18,8 @@ import logging
 import os
 import posixpath
 import re
+import tempfile
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -40,16 +42,24 @@ def safe_filename(name: str) -> str:
     return (cleaned or "MediaSage playlist")[:150]
 
 
+def _normalize_path(path: str) -> str:
+    form = (os.environ.get("ROON_PATH_NORM") or "NFC").strip().upper()
+    if form in ("NFC", "NFD", "NFKC", "NFKD"):
+        return unicodedata.normalize(form, path)
+    return path
+
+
 def _map_path(path: str) -> str:
     src = os.environ.get("ROON_PATH_FROM", "").rstrip("/")
     dst = os.environ.get("ROON_PATH_TO", "").rstrip("/")
     if src and dst and (path == src or path.startswith(src + "/")):
-        return dst + path[len(src):]
-    return path
+        path = dst + path[len(src):]
+    return _normalize_path(path)
 
 
 def build_m3u8(name: str, tracks: list[dict[str, Any]], folder: str) -> tuple[str, int]:
     """M3U8 text for tracks ({"file", "artist", "title", "duration_ms"}); returns (text, tracks written)."""
+    norm_folder = _normalize_path(folder)
     lines = ["#EXTM3U", f"#PLAYLIST:{name}"]
     written = 0
     for t in tracks:
@@ -58,7 +68,7 @@ def build_m3u8(name: str, tracks: list[dict[str, Any]], folder: str) -> tuple[st
             continue
         file = _map_path(file)
         # Plex paths are POSIX on the hosts we care about; keep them POSIX regardless of where we run.
-        rel = posixpath.relpath(file, folder) if file.startswith("/") and folder.startswith("/") else file
+        rel = posixpath.relpath(file, norm_folder) if file.startswith("/") and norm_folder.startswith("/") else file
         seconds = int((t.get("duration_ms") or 0) / 1000)
         lines.append(f"#EXTINF:{seconds},{t.get('artist') or ''} - {t.get('title') or ''}")
         lines.append(rel)
@@ -67,22 +77,36 @@ def build_m3u8(name: str, tracks: list[dict[str, Any]], folder: str) -> tuple[st
 
 
 def write_playlist(name: str, tracks: list[dict[str, Any]]) -> dict[str, Any]:
-    """Write the playlist for Roon. Returns {"written": bool, "path"/"error", "tracks"}."""
+    """Write the playlist for Roon atomically with a unique temp file. Returns {"written": bool, "path"/"error", "tracks"}."""
     folder = playlist_dir()
     if not folder:
         return {"written": False, "error": "ROON_PLAYLIST_DIR is not set"}
+    tmp_path: Path | None = None
     try:
         text, count = build_m3u8(name, tracks, folder)
         if not count:
+            logger.warning("Roon playlist '%s' not written: no track file paths", name)
             return {"written": False, "error": "no track file paths available"}
         target = Path(folder) / f"{safe_filename(name)}.m3u8"
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(target.name + ".tmp")
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, target)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=str(target.parent),
+            prefix=f".{target.name}.", suffix=".tmp", delete=False,
+        ) as tmp:
+            tmp.write(text)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            tmp_path = Path(tmp.name)
+        os.replace(tmp_path, target)
+        tmp_path = None
         logger.info("Roon playlist written: %s (%d tracks)", target, count)
         return {"written": True, "path": str(target), "tracks": count}
     except OSError as e:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         logger.warning("Writing Roon playlist '%s' failed: %s", name, e)
         return {"written": False, "error": str(e)}
 
@@ -117,15 +141,40 @@ def delete_playlist(name: str) -> bool:
         return False
 
 
+def cleanup_orphans(valid_titles: set[str]) -> list[str]:
+    """Remove .m3u8 files whose stem does not match any valid playlist title."""
+    folder = playlist_dir()
+    if not folder:
+        return []
+    path = Path(folder)
+    if not path.is_dir():
+        return []
+    valid_stems = {safe_filename(t) for t in valid_titles}
+    removed: list[str] = []
+    for entry in path.glob("*.m3u8"):
+        if entry.stem not in valid_stems:
+            try:
+                entry.unlink()
+                removed.append(entry.name)
+                logger.info("Removed orphan Roon playlist: %s", entry.name)
+            except OSError as e:
+                logger.warning("Failed to remove orphan Roon playlist '%s': %s", entry.name, e)
+    return removed
+
+
 def tracks_from_plex_playlist(playlist: Any) -> list[dict[str, Any]]:
     """Track dicts from a python-plexapi Playlist, in playlist order."""
     tracks = []
     for item in playlist.items():
         file = None
-        try:
-            file = item.media[0].parts[0].file
-        except (AttributeError, IndexError):
-            pass
+        for media in getattr(item, "media", None) or ():
+            for part in getattr(media, "parts", None) or ():
+                candidate = getattr(part, "file", None)
+                if candidate:
+                    file = candidate
+                    break
+            if file:
+                break
         tracks.append({
             "file": file,
             "artist": getattr(item, "originalTitle", None) or getattr(item, "grandparentTitle", ""),
