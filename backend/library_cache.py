@@ -1520,6 +1520,9 @@ def get_album_familiarity(
 ) -> dict[str, dict]:
     """Get familiarity data for albums aggregated from cached track play history.
 
+    Fork addition: a play is what the media server counted or what ListenBrainz / Roon saw, whichever is more, so an
+    album played only in Roon is not "unplayed".
+
     Classifies each album as:
     - "unplayed": 0 total plays across all tracks
     - "well-loved": avg plays per track >= 3
@@ -1534,12 +1537,18 @@ def get_album_familiarity(
     """
     conn = ensure_db_initialized()
     try:
+        has_listens = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'listens'").fetchone()
+        heard = (
+            "SELECT rating_key, COUNT(*) AS n, strftime('%Y-%m-%dT%H:%M:%S', MAX(listened_at), 'unixepoch') AS last "
+            "FROM listens WHERE rating_key IS NOT NULL GROUP BY rating_key"
+            if has_listens else "SELECT NULL AS rating_key, 0 AS n, NULL AS last WHERE 0"
+        )
         query = (
             "SELECT parent_rating_key, "
-            "SUM(view_count) AS total_plays, "
-            "AVG(view_count) AS avg_plays, "
-            "MAX(last_viewed_at) AS last_viewed "
-            "FROM tracks "
+            "SUM(MAX(COALESCE(view_count, 0), COALESCE(h.n, 0))) AS total_plays, "
+            "AVG(MAX(COALESCE(view_count, 0), COALESCE(h.n, 0))) AS avg_plays, "
+            "NULLIF(MAX(MAX(COALESCE(last_viewed_at, ''), COALESCE(h.last, ''))), '') AS last_viewed "
+            f"FROM tracks LEFT JOIN ({heard}) h ON h.rating_key = tracks.rating_key "
             "WHERE parent_rating_key IS NOT NULL AND parent_rating_key != '' "
         )
         params: list[str] = []

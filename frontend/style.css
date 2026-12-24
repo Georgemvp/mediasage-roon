@@ -4270,6 +4270,16 @@ body.no-scroll {
 .modal-card--wide {
     max-width: 760px;
     width: 94vw;
+    max-height: 90vh;
+    overflow-y: auto;
+}
+
+/* Long content scrolls inside the card: the close button stays within reach */
+.modal-card--wide > .modal-close {
+    position: sticky;
+    top: 0;
+    float: right;
+    z-index: 1;
 }
 
 .insights-grid {
@@ -4312,6 +4322,22 @@ body.no-scroll {
 .insights-section h3 {
     font-size: 0.9rem;
     margin: 0 0 8px;
+}
+
+.insights-section {
+    text-align: left;
+}
+
+.insights-section ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    font-size: 0.9rem;
+    color: var(--text-secondary);
+}
+
+.insights-section li {
+    margin-bottom: 4px;
 }
 
 .insights-actions {

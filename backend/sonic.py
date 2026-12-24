@@ -264,8 +264,12 @@ def rank_pool(
     avoid: set[str] | None = None,
     explore: float = EXPLORE_SHARE,
     rng: random.Random | None = None,
+    explore_weights: dict[str, float] | None = None,
 ) -> list[Any]:
     """Pick `limit` candidates: mostly the best-scoring tracks (shuffled within ties), plus random ones.
+
+    With `explore_weights` (0-1 per track, see taste.ranks) the random part leans towards the edge of the listener's
+    taste instead of the whole library; a track without a weight still has a small chance.
 
     Tracks in `avoid` (last run of a scheduled playlist) are left out while enough others remain.
     The result is shuffled, so the AI does not read the order as a ranking.
@@ -289,7 +293,13 @@ def rank_pool(
     picked = scored[:want_scored]
     chosen = {t.rating_key for t in picked}
     rest = [t for t in pool if t.rating_key not in chosen]
-    picked += rng.sample(rest, min(len(rest), limit - len(picked)))
+    want_random = min(len(rest), limit - len(picked))
+    if explore_weights:
+        # Weighted sampling without replacement (Efraimidis-Spirakis)
+        rest.sort(key=lambda t: rng.random() ** (1 / max(explore_weights.get(t.rating_key, 0.0), 0.03)), reverse=True)
+        picked += rest[:want_random]
+    else:
+        picked += rng.sample(rest, want_random)
     rng.shuffle(picked)
     return picked
 

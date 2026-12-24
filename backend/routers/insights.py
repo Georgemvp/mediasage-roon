@@ -49,6 +49,17 @@ async def listening_recent() -> dict:
     return await asyncio.to_thread(listening.recent)
 
 
+@router.get("/taste/profile")
+async def taste_profile() -> dict:
+    """Who the listener is according to their listens, and the familiar / new mix the playlists aim for."""
+    from backend import balance
+
+    def build() -> dict:
+        return {**balance.status(), "profile": balance.profile()}
+
+    return await asyncio.to_thread(build)
+
+
 @router.get("/tracks/sound")
 async def tracks_sound(keys: str = Query(..., max_length=4000)) -> dict:
     """Tempo, key and energy per track (comma-separated rating keys)."""

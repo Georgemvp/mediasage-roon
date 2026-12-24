@@ -16,7 +16,7 @@ from backend.llm_client import get_llm_client
 from backend.models import GenerateResponse, Track
 from backend.plex_client import PlexQueryError
 from backend.config import get_current_media_client
-from backend import audio, dayparts, lb_recs, library_cache, listening, runlog, seasons, sonic, taste, variety, weather, widen
+from backend import audio, balance, dayparts, lb_recs, library_cache, listening, runlog, seasons, sonic, taste, variety, weather, widen
 
 logger = logging.getLogger(__name__)
 
@@ -190,6 +190,15 @@ def _get_tracks_from_cache_or_plex(
 HABIT_BONUS = 0.4    # artists you often play at this moment (was 0.75: the same ones came back every daypart)
 TASTE_MIN = 8        # tracks played to the end before their sound counts as taste
 TASTE_BONUS = 0.4    # at most; the mood match (1 per mood, model bonus) stays leading
+# How much a track's place in your taste counts among those that fit the request: +1.2 when it is close, down to -1.2
+# for the furthest. (At a 0.5 bonus for the top 5,000 it was lost in the tie-break noise.)
+TASTE_WEIGHT = 1.2
+# From this place on every track is equally close: taste keeps out what does not suit you, it does not chase the very
+# closest. Without this ceiling the mixes narrowed to the same 1980s hits (147 -> 130 different artists in 8 mixes).
+TASTE_CLOSE = 0.8
+TASTE_FAR = 0.45
+TASTE_SAY = 0.5      # in the final choice: how far your taste may move a pick, against the AI's own order (0-1)
+SPARE_PICKS = 0.4    # extra picks asked for, so there is something to choose from
 NAMED_ARTIST_MAX = 3   # tracks by an artist the request itself names; others get one
 RECENT_HOURS = 36   # tracks any playlist got this recently are left out of the next ones
 
@@ -309,6 +318,8 @@ def generate_playlist_stream(
         discovery_text = ""
         lb_picked: set[str] = set()   # tracks that got a ListenBrainz recommendation bonus
         scores: dict[str, float] = {}
+        places: dict[str, float] = {}     # each track's place in the listener's taste, 0-1 (backend/taste.py)
+        track_groups: dict[str, str] = {}  # heard before / known artist / new artist (backend/balance.py)
         arc = audio.arc_for(energy_arc, moment_daypart)
         use_sonic = using_cache and sonic.has_moods()
         trace.stage("context", day=day.isoformat(), weekday=moment_weekday, daypart=moment_daypart, moment=moment_text, weather=weather_text, season=season_text,
@@ -408,10 +419,14 @@ def generate_playlist_stream(
                     avoid |= leave_out
                     pool_info.update(feedback_scored=len(played), feedback_down=sum(1 for d in played.values() if d < 0),
                                      left_out=len(leave_out))
-                    # Taste model (includes negative penalties for strongly-disliked sound)
-                    taste_bonus, taste_info = taste.bonuses(moment_daypart, include_penalties=True)
+                    # Taste: every track that fits moves up or down with its place in what you play
+                    places, taste_info = taste.ranks()
                     pool_info.update(taste_info)
-                    if not taste_bonus:
+                    for key, place in places.items():
+                        if scores.get(key, 0) > 0:
+                            scores[key] += TASTE_WEIGHT * (2 * _closeness(place) - 1)
+                    taste_bonus: dict[str, float] = {}
+                    if not places:
                         seeds = list(listening.roon_completed())
                         if len(seeds) >= TASTE_MIN:
                             taste_bonus = audio.similarity_scores(seeds, bonus=TASTE_BONUS)
@@ -429,7 +444,9 @@ def generate_playlist_stream(
                             lb_picked.add(key)
                             recommended += 1
                     pool_info["lb_recommended"] = recommended
-                    habit_artists = listening.moment_artists(moment_weekday, moment_daypart)
+                    # Only without a taste model: checked over 11 fortnights, a preference per daypart predicted
+                    # nothing beyond the overall taste, it just brought the same few artists back every day
+                    habit_artists = [] if places else listening.moment_artists(moment_weekday, moment_daypart)
                     if habit_artists:
                         habits = {a.lower() for a in habit_artists}
                         for t in pool:
@@ -457,7 +474,8 @@ def generate_playlist_stream(
                     for key, p in penalties.items():
                         scores[key] = scores.get(key, 0) + p
                     pool_info["artist_penalised"] = len(penalties)
-                filtered_tracks = sonic.rank_pool(pool, scores, limit, avoid=avoid)
+                filtered_tracks = sonic.rank_pool(pool, scores, limit, avoid=avoid,
+                                                  explore_weights={k: _closeness(p) ** 3 for k, p in places.items()})
                 in_pool = {t.rating_key for t in filtered_tracks}
                 seasonal_extra = [t for t in seasons.keyword_tracks(pool, day, seasonal)
                                   if t.rating_key not in in_pool and t.rating_key not in avoid]
@@ -471,6 +489,13 @@ def generate_playlist_stream(
                     logger.info("Seasonal: %d extra tracks named after the moment", len(seasonal_extra))
                 track_moods = sonic.moods_for(t.rating_key for t in filtered_tracks)
                 track_feats = audio.features_for(t.rating_key for t in filtered_tracks)
+                try:
+                    track_groups = balance.groups(filtered_tracks)
+                except Exception as e:
+                    logger.warning("Heard / new per track unavailable: %s", e)
+                if places:
+                    known = [places[t.rating_key] for t in filtered_tracks if t.rating_key in places]
+                    pool_info["taste_place"] = round(sum(known) / len(known), 3) if known else None
                 pool_info.update(habit_artists=habit_artists[:12], avoided=len(avoid), scored=len(scores),
                                  seasonal_extra=len(seasonal_extra), analysed=len(track_feats))
                 logger.info("Sonic pool: %d of %d tracks, moods=%s, scored=%d, avoided=%d, analysed=%d",
@@ -518,6 +543,7 @@ def generate_playlist_stream(
             mood_text = "; ".join(filter(None, [
                 sonic.describe(track_moods.get(t.rating_key, []), wanted_moods),
                 audio.describe(track_feats.get(t.rating_key)),
+                _taste_note(places.get(t.rating_key), track_groups.get(t.rating_key)),
             ]))
             return f"{line} [{mood_text}]" if mood_text else line
 
@@ -570,6 +596,31 @@ def generate_playlist_stream(
             generation_parts.append(
                 "Artists the listener often plays at this moment (a hint, not a rule): " + ", ".join(habit_artists))
 
+        # What the listener loves, and what the notes per track mean. A scheduled mix also gets a target for how much
+        # is familiar and how much is new; a typed request says itself what it wants
+        quota: dict[str, int] | None = None
+        if places or track_groups:
+            try:
+                about = balance.profile_text()
+            except Exception as e:
+                logger.warning("Listener profile unavailable: %s", e)
+                about = ""
+            if about:
+                generation_parts.append(about)
+            generation_parts.append(
+                "Each track may end with 'taste close' or 'taste far' (how near it is to what this listener plays; no "
+                "note is in between) and whether they 'heard' it before, know the artist but not the song "
+                "('unheard'), or have never played the artist ('new artist'). Leave out 'taste far' unless the "
+                "request really asks for it. Closer is not better in itself: do not pile up the obvious hits, but "
+                "spread your choice over different eras, styles and lesser-known tracks, as this listener does.")
+            if track_groups and not save_to_history and not discovery and not artists:
+                share = balance.shares()
+                quota = balance.quotas(track_count, share)
+                pool_info["mix_target"] = {g: round(v, 2) for g, v in share.items()}
+                generation_parts.append(
+                    f"Aim for about {quota[balance.HEARD]} heard, {quota[balance.ARTIST]} unheard and "
+                    f"{quota[balance.NEW]} new-artist tracks out of {track_count}.")
+
         # Scheduled mixes (no artists asked for): one track per artist, so a mix isn't half a few names
         # A free request too, except for artists it names itself ("in the style of Dire Straits")
         one_per_artist = not artists and (not save_to_history or genre_hint)
@@ -591,7 +642,7 @@ def generate_playlist_stream(
                 "The listener keeps these tracks from the previous version. Do not pick them again; choose the rest so "
                 "it fits the request and sits well next to them:\n"
                 + "\n".join(f"- {t.artist} - {t.title}" for t in kept))
-        wanted_picks = track_count - len(kept) + max(3, round(track_count * 0.2))
+        wanted_picks = track_count - len(kept) + max(3, round(track_count * (SPARE_PICKS if places else 0.2)))
         generation_parts.append(
             f"\nSelect {wanted_picks} tracks from this list, best first (the last few are spares in case a pick "
             f"cannot be used). Only tracks from this list exist in the library:\n{track_list}")
@@ -619,6 +670,8 @@ def generate_playlist_stream(
             return
         # Small models sometimes return plain strings instead of {"artist", "title"} objects
         track_selections = [sel for sel in track_selections if isinstance(sel, dict)]
+        if places or quota:
+            track_selections = _weigh_by_taste(track_selections, filtered_tracks, places, track_groups, quota)
 
         # Step 6: Match tracks
         yield emit("progress", {"step": "matching", "message": f"Matching {len(track_selections)} selections to library..."})
@@ -711,7 +764,9 @@ def generate_playlist_stream(
         trace.stage("match", picks=len(track_selections), matched=len(matched_tracks), wanted=track_count,
                     unmatched=len(unmatched), unmatched_examples=unmatched[:8], by_number=by_number,
                     duplicates=duplicates, artist_skipped=len(artist_spares) - artist_repeats,
-                    artist_repeats=artist_repeats, backfilled=backfilled,
+                    artist_repeats=artist_repeats, backfilled=backfilled, mix_target=pool_info.get("mix_target"),
+                    mix=dict(Counter(track_groups[t.rating_key] for t in matched_tracks if t.rating_key in track_groups)),
+                    taste_place=_mean_place(matched_tracks, places),
                     **_pick_ranks(matched_tracks, filtered_tracks, scores))
         if not matched_tracks:
             if track_selections:
@@ -872,6 +927,8 @@ def generate_playlist_stream(
             tracks=[{"rating_key": t.rating_key, "artist": t.artist, "title": t.title, "year": t.year,
                      "reason": track_reasons.get(t.rating_key, ""),
                      **{k: (flow_feats.get(t.rating_key) or {}).get(k) for k in ("bpm", "bpm_conf", "camelot", "key_conf", "energy")},
+                     **({"group": track_groups[t.rating_key]} if t.rating_key in track_groups else {}),
+                     **({"taste": round(places[t.rating_key], 2)} if t.rating_key in places else {}),
                      **({"lb": True} if t.rating_key in lb_picked else {})}
                     for t in matched_tracks],
         )
@@ -889,6 +946,53 @@ def generate_playlist_stream(
     except Exception as e:
         logger.exception("Error during playlist generation")
         yield fail(str(e), e)
+
+
+_GROUP_NOTE = {balance.HEARD: "heard", balance.ARTIST: "unheard", balance.NEW: "new artist"}
+
+
+def _closeness(place: float) -> float:
+    """0-1, level from TASTE_CLOSE up."""
+    return min(1.0, place / TASTE_CLOSE)
+
+
+def _taste_note(place: float | None, group: str | None) -> str:
+    """"taste close, unheard": what the listener's own history says about a track, for the AI."""
+    near = "" if place is None or TASTE_FAR <= place < TASTE_CLOSE else "taste far" if place < TASTE_FAR else "taste close"
+    return ", ".join(filter(None, [near, _GROUP_NOTE.get(group or "", "")]))
+
+
+def _mean_place(tracks: list[Track], places: dict[str, float]) -> float | None:
+    known = [places[t.rating_key] for t in tracks if t.rating_key in places]
+    return round(sum(known) / len(known), 3) if known else None
+
+
+def _weigh_by_taste(selections: list[dict], candidates: list[Track], places: dict[str, float],
+                    groups: dict[str, str], quota: dict[str, int] | None) -> list[dict]:
+    """The AI gives more picks than needed, best first; this decides which make it. Its order and the listener's taste
+    count together, and a group (heard / known artist / new artist) that is full waits until the others had their turn.
+    Picks that match nothing go first: they are skipped, and counted, anyway."""
+    unknown, found = [], []
+    for i, selection in enumerate(selections):
+        track = _pick_track(selection, candidates, set())
+        if track is None:
+            unknown.append(selection)
+            continue
+        value = 1 - i / max(1, len(selections)) + TASTE_SAY * _closeness(places.get(track.rating_key, 0.5))
+        found.append((value, selection, groups.get(track.rating_key)))
+    found.sort(key=lambda f: -f[0])
+    if not quota:
+        return unknown + [selection for _, selection, _ in found]
+    room = dict(quota)
+    first, later = [], []
+    for _, selection, group in found:
+        if group in room and room[group] <= 0:
+            later.append(selection)
+        else:
+            if group in room:
+                room[group] -= 1
+            first.append(selection)
+    return unknown + first + later
 
 
 def _pick_ranks(picked: list[Track], candidates: list[Track], scores: dict[str, float]) -> dict:

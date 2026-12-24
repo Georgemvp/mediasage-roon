@@ -102,16 +102,37 @@
 > **Variety**: one version per song (the album original wins), tracks another playlist got in the last 36 hours
 > stay out, a daypart mix doesn't repeat its own tracks for a week, artists played in the last 4 days get a
 > penalty that fades, and scheduled mixes take at most one track per artist (a second only when the picks fall
-> short; `match.artist_repeats` in the run log). The habit hint for a weekday + daypart is a small bonus (0.4).
+> short; `match.artist_repeats` in the run log). The habit hint for a weekday + daypart (0.4) only plays without a
+> taste model: it predicted nothing beyond the overall taste.
 > A library sync leaves out tracks Plex marked as deleted (file gone).
 >
-> **Taste model** (`backend/taste.py`): learns which *sound* you choose from what you listen to. A logistic model on
-> the CLAP vectors, trained on the tracks you played in the last two years (ListenBrainz listens and Roon plays to
-> the end; skips count as "no") against the rest of the library, retrained as new listens come in. At every
-> training it first predicts your last 14 days from what came before (AUC, kept per day in `taste_history`, shown in
-> `/api/health` -> `taste`); a model per daypart joins only where it predicts better. The 5,000 tracks that sound
-> most like you get a bonus (up to 0.5). The whole ListenBrainz history is fetched once in the background
-> (`listening.backfill()`; the regular sync only reads new listens).
+> **Taste model** (`backend/taste.py`, `backend/affinity.py`): learns from ListenBrainz and Roon what you will want to
+> hear. It combines the sound of a track (a logistic model on the CLAP vectors, once over two years and once over the
+> last months) with artist, album, genre, era, popularity and how long ago you played them. How much each of those
+> counts is not set by hand: at every training it goes back to earlier fortnights, looks at what was known then and
+> what you played next, and learns the weights from that. So it follows your taste as it shifts. Skips and thumbs
+> down count against a track and its artist. It retrains as new listens come in (at most every 6 hours) and is only
+> used while it predicts the last three fortnights better than sound alone; otherwise the sound model stays.
+> Walked back over 22 fortnights of 2026: of what was really played next, 30% was among its 2,000 best guesses out of
+> 72,700 tracks (sound only: 11%); of songs never heard before 15% (sound only: 9%). `/api/health` -> `taste` has the current check
+> figures and weights.
+>
+> **What it does with it**: among the tracks that fit the request, a track far from your taste sinks (up to 1.2) and one
+> close to it rises. The closest fifth of the library all counts the same: taste keeps out what does not suit you, it
+> does not chase the very closest, because then every mix narrows to the same hits. The random quarter of the
+> candidates leans towards your taste too. The AI gets a short profile of you, and per track whether it is close or
+> far and whether you know it. It picks 40% more tracks than needed; its order and your taste together decide which
+> make it. Trial of 8 scheduled mixes before and after, same model: tracks from the half furthest from your taste 8.5% -> 1%, songs
+> repeated when asking the same thing twice 18 -> 15, different artists 147 -> 135 of 200, mood match score -14%,
+> about $0.005 more per mix.
+>
+> **Familiar and new** (`backend/balance.py`): a scheduled mix aims for a share of songs you heard before (at most
+> 40%), new songs by artists you know, and artists new to you. It starts from your own listening and corrects itself
+> from what you sit through and what you skip in the mixes; a playlist nobody started does not count.
+> `GET /api/taste/profile` shows the profile, the shares and the tally.
+>
+> The whole ListenBrainz history is fetched once in the background (`listening.backfill()`; the regular sync only
+> reads new listens).
 >
 > **ListenBrainz recommendations** (`backend/lb_recs.py`): once a day the 1000 collaborative-filtering
 > recommendations for `LISTENBRAINZ_USER` and the latest *Weekly Exploration* playlist are matched to the library.

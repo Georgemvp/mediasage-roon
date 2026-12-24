@@ -1,11 +1,12 @@
 """Fork addition: a taste model that learns from what you listen to.
 
-What it learns: which *sound* you play, out of everything in your library. A weighted logistic model
-(optionally blended with multi-prototype similarity when that improves holdout AUC) on L2-normalized,
-un-whitened CLAP PCA vectors (audio._pca_unit, falling back to audio._reduced). Trained on recency-decayed
-ListenBrainz listens and Roon plays (scaled by completion fraction) against a background sample of the
-library; skipped tracks and explicit thumbs-down bans count as TRUE negatives (never silently dropped
-because of an old play).
+Two steps. First the *sound* you play, out of everything in your library: a weighted logistic model (optionally
+blended with multi-prototype similarity when that improves holdout AUC) on L2-normalized, un-whitened CLAP PCA
+vectors (audio._pca_unit, falling back to audio._reduced), trained on ListenBrainz listens and Roon plays (more
+plays weigh more, up to a point) against a background sample of the library; skipped tracks and explicit
+thumbs-down bans count as TRUE negatives. Then backend/affinity.py adds artist, album, genre, era, popularity and
+recency, with weights learned from your own past fortnights. Its score replaces the sound-only one as long as it
+predicts better; ranks() gives every track's place in your taste (0-1) to the playlist generator.
 
 Every training first holds back the last 14 days, filters skips to <= cut (no leakage), trains on what
 came before, and checks AUC on the held-out 14 days (including Roon plays). Trained scores and metadata
@@ -28,7 +29,6 @@ from backend import audio, library_cache, listening
 logger = logging.getLogger(__name__)
 
 HISTORY_DAYS = 730          # sliding 2-year window
-DECAY_DAYS = 180.0          # exponential recency decay half-life scale
 MIN_POSITIVES = 150         # tracks played (with a sound vector) before the model is trusted
 BACKGROUND = 6              # library tracks per played track as "not chosen" (at most 30,000)
 SKIP_WEIGHT = 3.0           # skipped track weight as negative
@@ -43,6 +43,8 @@ BOTTOM = 3500               # tracks in strongly-disliked tail that get a mild n
 BONUS = 0.5                 # max positive bonus (mood match = 1.0)
 PENALTY = -0.4              # max negative penalty for strongly disliked sound
 PROTOTYPES = 8              # taste islands for multi-modal similarity blend
+
+MODEL_VERSION = "learned-1"  # raise when the model works differently: a stored one of another version is not used
 
 _ensured_dbs: set[str] = set()
 _lock = threading.Lock()
@@ -97,11 +99,6 @@ def _vector_sig() -> str:
         return "none"
 
 
-def _decay(ts: int | float, ref: float) -> float:
-    age_days = max(0.0, (ref - float(ts)) / 86400.0)
-    return math.exp(-age_days / DECAY_DAYS)
-
-
 def _examples(until: int | None = None) -> tuple[Counter, set[str], dict[str, Counter]]:
     """(played track -> count, skipped/banned tracks, daypart -> played tracks) up to `until`."""
     from backend import dayparts, roon_plays
@@ -111,7 +108,8 @@ def _examples(until: int | None = None) -> tuple[Counter, set[str], dict[str, Co
     played: Counter = Counter()
     by_part: dict[str, Counter] = {}
     since = int(ref - HISTORY_DAYS * 86400)
-    for ts, rk, *_ in listening._listens(since, until):
+    # Roon scrobbles to ListenBrainz: history() counts a play that both of them saw once
+    for ts, rk, *_ in listening.history(since, until):
         if rk:
             played[rk] += 1
             by_part.setdefault(dayparts.at(datetime.fromtimestamp(ts, tz))[1], Counter())[rk] += 1
@@ -119,11 +117,7 @@ def _examples(until: int | None = None) -> tuple[Counter, set[str], dict[str, Co
     skipped_counts: Counter = Counter()
     try:
         for ts, rk, outcome, *_ in roon_plays.plays(since, until):
-            if not rk:
-                continue
-            if outcome in ("completed", "heard"):
-                played[rk] += 1
-            elif outcome == "skipped":
+            if rk and outcome == "skipped":
                 skipped_counts[rk] += 1
     except Exception as e:
         logger.warning("Roon plays not read for the taste model: %s", e)
@@ -153,22 +147,15 @@ def _examples(until: int | None = None) -> tuple[Counter, set[str], dict[str, Co
 
 def _examples_between(since: int) -> tuple[Counter, set[str], dict[str, Counter]]:
     """Played tracks (ListenBrainz + Roon) after `since`: held-out evaluation target."""
-    from backend import dayparts, roon_plays
+    from backend import dayparts
 
     tz = listening._tz()
     played: Counter = Counter()
     by_part: dict[str, Counter] = {}
-    for ts, rk, *_ in listening._listens(since):
+    for ts, rk, *_ in listening.history(since):
         if rk:
             played[rk] += 1
             by_part.setdefault(dayparts.at(datetime.fromtimestamp(ts, tz))[1], Counter())[rk] += 1
-    try:
-        for ts, rk, outcome, *_ in roon_plays.plays(since):
-            if rk and outcome in ("completed", "heard"):
-                played[rk] += 1
-                by_part.setdefault(dayparts.at(datetime.fromtimestamp(ts, tz))[1], Counter())[rk] += 1
-    except Exception:
-        pass
     return played, set(), by_part
 
 
@@ -269,7 +256,7 @@ def _save_model(sig: str, trained: dict[str, Any]) -> None:
                 "INSERT OR REPLACE INTO taste_model (id, vector_sig, info, listens, overall, dayparts) "
                 "VALUES (1, ?, ?, ?, ?, ?)",
                 (
-                    sig,
+                    f"{MODEL_VERSION}|{sig}",
                     json.dumps(trained["info"]),
                     int(trained.get("listens") or 0),
                     np.asarray(trained["overall"], dtype="<f4").tobytes(),
@@ -294,7 +281,7 @@ def _load_model(sig: str, expected_len: int) -> dict[str, Any] | None:
             row = conn.execute("SELECT vector_sig, info, listens, overall, dayparts FROM taste_model WHERE id = 1").fetchone()
         finally:
             conn.close()
-        if not row or row[0] != sig or not row[3]:
+        if not row or row[0] != f"{MODEL_VERSION}|{sig}" or not row[3]:
             return None
         overall = np.frombuffer(row[3], dtype="<f4").copy()
         if len(overall) != expected_len:
@@ -317,7 +304,8 @@ def _record(info: dict[str, Any], tried: dict[str, Any]) -> None:
         conn.execute(
             "INSERT INTO taste_history VALUES (?, ?, ?, ?, ?)",
             (info["trained_at"], info["taste_positives"], info["taste_auc"], info["taste_auc_new"],
-             json.dumps({"used": info["taste_dayparts"], "tried": tried})),
+             json.dumps({"used": info["taste_dayparts"], "tried": tried, "check": info.get("taste_check"),
+                         "sound_only": info.get("taste_check_sound_only"), "weights": info.get("taste_weights")})),
         )
         conn.commit()
     finally:
@@ -391,6 +379,21 @@ def train(now: float | None = None) -> dict[str, Any]:
     if len(played_rows) < MIN_POSITIVES:
         info["taste_model"] = "too few listens"
         return {"info": info}
+    # 3. Taste beyond sound (artist, album, genre, era...), used only when it predicted the past weeks better
+    try:
+        from backend import affinity
+
+        wider = affinity.train(now, signature=_vector_sig())
+    except Exception as e:
+        logger.warning("Taste beyond sound failed: %s", e)
+        wider = None
+    if wider is not None:
+        info["taste_check"] = wider["info"]["check"]
+        info["taste_check_sound_only"] = wider["info"]["check_sound_only"]
+        if wider["score"] is not None:
+            info.update(taste_model="learned", taste_weights=wider["info"]["weights"], taste_dayparts=[])
+            _record(info, tried_parts)
+            return {"info": info, "overall": wider["score"], "dayparts": {}, "listens": _listen_count()}
     if auc == auc and auc < MIN_AUC:
         info["taste_model"] = "too weak"
         return {"info": info}
@@ -438,6 +441,23 @@ def model(now: float | None = None) -> dict[str, Any]:
         return trained
 
 
+def ranks() -> tuple[dict[str, float], dict[str, Any]]:
+    """Every track's place in your taste: 0 (furthest from it) to 1 (closest). Empty without a usable model."""
+    import numpy as np
+
+    m = model()
+    info = {k: v for k, v in m["info"].items() if k != "trained_at"}
+    score = m.get("overall")
+    if score is None:
+        return {}, info
+    if m.get("ranks") is None:
+        keys = audio._embeddings()[0]
+        place = np.empty(len(score), dtype=np.float32)
+        place[np.argsort(score, kind="stable")] = np.linspace(0.0, 1.0, len(score), dtype=np.float32)
+        m["ranks"] = dict(zip(keys, place.tolist()))
+    return m["ranks"], info
+
+
 def bonuses(daypart: str | None = None, include_penalties: bool = False) -> tuple[dict[str, float], dict[str, Any]]:
     """Bonus for the TOP tracks closest to taste (and optionally negative penalties for bottom tail)."""
     import numpy as np
@@ -482,9 +502,13 @@ def status() -> dict[str, Any]:
         return {"trained": False}
     t, positives, auc, auc_new, parts = rows[0]
     week_ago = next((r for r in rows if r[0] <= t - 6 * 86400), None)
+    extra = json.loads(parts) if parts else {}
     return {
         "trained": True, "trained_at": t, "positives": positives, "auc": auc, "auc_new": auc_new,
-        "dayparts": (json.loads(parts) if parts else {}).get("used", []),
+        "dayparts": extra.get("used", []),
+        "check": extra.get("check"), "check_sound_only": extra.get("sound_only"), "weights": extra.get("weights"),
         "auc_week_ago": week_ago[2] if week_ago else None,
-        "history": [{"at": r[0], "auc": r[2], "positives": r[1]} for r in reversed(rows[:30])],
+        "history": [{"at": r[0], "auc": r[2], "positives": r[1],
+                     "recall": ((json.loads(r[4]) if r[4] else {}).get("check") or {}).get("recall")}
+                    for r in reversed(rows[:30])],
     }
