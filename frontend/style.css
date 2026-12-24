@@ -1169,6 +1169,20 @@ textarea {
     white-space: nowrap;
 }
 
+/* As a button outside .prompt-pills (presets, ideas in the insights window): no raw browser border */
+button.prompt-pill {
+    border: 1px solid var(--border);
+    font-family: var(--font-family);
+    padding: var(--spacing-xs) var(--spacing-md);
+    cursor: pointer;
+}
+
+button.prompt-pill:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+    border-color: var(--accent);
+}
+
 .cost-display {
     font-size: var(--font-size-sm);
     color: var(--text-secondary);
@@ -3786,11 +3800,11 @@ body.no-scroll {
     margin-bottom: var(--spacing-md);
 }
 
+/* Actions go below the text: next to it, this many buttons squeeze the text to one letter per line */
 .schedule-item {
     display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: var(--spacing-md);
+    flex-direction: column;
+    gap: var(--spacing-sm);
     padding: var(--spacing-md) 0;
     border-top: 1px solid var(--border);
 }
@@ -3821,9 +3835,7 @@ body.no-scroll {
 .schedule-item-actions {
     display: flex;
     flex-wrap: wrap;
-    justify-content: flex-end;
     gap: var(--spacing-sm);
-    flex-shrink: 0;
 }
 
 .schedule-item-actions .confirming {
@@ -3832,13 +3844,8 @@ body.no-scroll {
 }
 
 @media (max-width: 768px) {
-    .schedule-fields,
-    .schedule-item {
+    .schedule-fields {
         flex-direction: column;
-    }
-
-    .schedule-item-actions {
-        justify-content: flex-start;
     }
 }
 
@@ -3967,6 +3974,7 @@ body.no-scroll {
     background: var(--bg-secondary);
     border-bottom: 1px solid var(--border);
     padding: 8px 16px;
+    margin-bottom: var(--spacing-lg);
 }
 
 .roon-now-inner {

@@ -2348,6 +2348,16 @@ async def get_result(result_id: str) -> ResultDetail:
     return ResultDetail(**result, schedulable=bool(result.get("request")))
 
 
+@app.delete("/api/results/{result_id}", status_code=204)
+async def delete_result(result_id: str) -> Response:
+    """Remove a saved result from the history. A playlist saved from it stays."""
+    if not _RESULT_ID_RE.match(result_id):
+        raise HTTPException(status_code=400, detail="Invalid result ID format")
+    if not await asyncio.to_thread(library_cache.delete_result, result_id):
+        raise HTTPException(status_code=404, detail="Result not found")
+    return Response(status_code=204)
+
+
 # =============================================================================
 # Smart Genre Grouping
 # =============================================================================

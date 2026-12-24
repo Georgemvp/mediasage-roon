@@ -797,9 +797,15 @@ function markHistoryStale() {
     _historyCache.stale = true;
 }
 
+/** SQLite timestamps are UTC without saying so ("2026-12-24 19:18:32"): read as local time they are hours off */
+function parseUtc(value) {
+    const text = String(value).replace(' ', 'T');
+    return new Date(/(Z|[+-]\d\d:?\d\d)$/.test(text) ? text : `${text}Z`);
+}
+
 /** Relative timestamp for history cards */
 function relativeTime(isoString) {
-    const date = new Date(isoString);
+    const date = parseUtc(isoString);
     const now = new Date();
     const diffMs = now - date;
     const diffMin = Math.floor(diffMs / 60000);
@@ -822,7 +828,7 @@ function relativeTime(isoString) {
 
 /** Date group label for a given ISO timestamp */
 function dateGroupLabel(isoString) {
-    const date = new Date(isoString);
+    const date = parseUtc(isoString);
     const now = new Date();
 
     // Today
