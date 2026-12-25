@@ -49,6 +49,43 @@ def test_openai_truncation_raises():
         client._complete_openai("p", "s", "mistral-5-flash")
 
 
+def _chat_response(finish_reason, content, output_tokens):
+    choice = MagicMock(finish_reason=finish_reason, message=MagicMock(content=content))
+    return MagicMock(choices=[choice], usage=MagicMock(prompt_tokens=100, completion_tokens=output_tokens))
+
+
+def _mistral_client(*responses):
+    client = _mock_llm_client()
+    client.provider = "mistral"
+    client._client = MagicMock()
+    client._client.chat.completions.create.side_effect = list(responses)
+    return client
+
+
+def test_truncated_reasoning_answer_is_tried_once_more():
+    """A reasoning model sometimes keeps thinking up to the limit; the same prompt then works the next time."""
+    client = _mistral_client(_chat_response("length", "", 32000), _chat_response("stop", "[1, 2]", 9000))
+    response = client._complete("p", "s", "mistral-5-flash")
+    assert response.content == "[1, 2]"
+    # The cut-off answer is billed too
+    assert (response.input_tokens, response.output_tokens) == (200, 41000)
+
+
+def test_truncated_twice_gives_up():
+    client = _mistral_client(*[_chat_response("length", "", 32000) for _ in range(3)])
+    with pytest.raises(RuntimeError, match="truncated"):
+        client._complete("p", "s", "mistral-5-flash")
+    assert client._client.chat.completions.create.call_count == 2
+
+
+def test_truncated_answer_without_reasoning_is_not_retried():
+    """Without thinking the answer itself is too long, so a second try would only cost money."""
+    client = _mistral_client(*[_chat_response("length", "[1", 8192) for _ in range(2)])
+    with pytest.raises(RuntimeError, match="truncated"):
+        client._complete("p", "s", "some-model-without-effort")
+    assert client._client.chat.completions.create.call_count == 1
+
+
 def test_roon_export_nfc_and_multipart():
     import unicodedata
 

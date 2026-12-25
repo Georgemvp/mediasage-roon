@@ -75,6 +75,18 @@ def estimate_cost_for_model(
     return input_cost + output_cost
 
 
+class RunawayReasoningError(RuntimeError):
+    """A reasoning model spent its whole token limit before finishing the answer.
+
+    Unlike an answer that is simply too long, this is incidental: the same prompt normally works the next time.
+    """
+
+    def __init__(self, message: str, input_tokens: int = 0, output_tokens: int = 0):
+        super().__init__(message)
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+
+
 def _is_transient_llm_error(exc: Exception) -> bool:
     """True for rate limits, 5xx gateway errors, and transient network drops."""
     if isinstance(exc, (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError)):
@@ -209,14 +221,18 @@ class LLMClient:
         if not getattr(response, "choices", None):
             raise RuntimeError(f"{model} returned no choices")
         choice = response.choices[0]
-        if getattr(choice, "finish_reason", None) == "length":
-            logger.warning("OpenAI-compatible response truncated (finish_reason=length) for %s", model)
-            raise RuntimeError(f"{model} response was truncated (hit token limit); try fewer tracks")
-
-        content = _text_content(choice.message.content)
         # Use getattr for safe token access (custom providers may omit usage)
         input_tokens = getattr(response.usage, "prompt_tokens", 0) if response.usage else 0
         output_tokens = getattr(response.usage, "completion_tokens", 0) if response.usage else 0
+        if getattr(choice, "finish_reason", None) == "length":
+            logger.warning("OpenAI-compatible response truncated (finish_reason=length) for %s: %d output tokens, "
+                           "%d chars of answer", model, output_tokens, len(_text_content(choice.message.content)))
+            message = f"{model} response was truncated (hit token limit); try fewer tracks"
+            if "reasoning_effort" in kwargs:
+                raise RunawayReasoningError(message, input_tokens, output_tokens)
+            raise RuntimeError(message)
+
+        content = _text_content(choice.message.content)
         return LLMResponse(
             content=content,
             input_tokens=input_tokens,
@@ -396,10 +412,16 @@ class LLMClient:
 
         extra = {"json_mode": True} if json_mode else {}
         response = None
+        runaway: RunawayReasoningError | None = None
         for attempt in range(3):
             try:
                 response = complete(prompt, system, model, effort, **extra)
                 break
+            except RunawayReasoningError as e:
+                if runaway or attempt == 2:
+                    raise
+                runaway = e
+                logger.warning("%s used up its token limit without finishing; trying once more", model)
             except _TIMEOUT_ERRORS as e:
                 seconds = self.config.request_timeout
                 waited = f"{seconds} seconds" if seconds < 120 else f"{seconds / 60:g} minutes"
@@ -416,6 +438,10 @@ class LLMClient:
                     continue
                 raise
         assert response is not None
+        if runaway:
+            # The cut-off answer is billed too
+            response.input_tokens += runaway.input_tokens
+            response.output_tokens += runaway.output_tokens
         response.local = self.provider in ("ollama", "custom")
         return response
 
